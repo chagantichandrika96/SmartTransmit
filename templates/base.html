@@ -32,7 +32,12 @@
       <nav class="main-nav" id="mainNav">
         <a href="{{ url_for('index') }}" class="nav-link {% if active_page == 'home' %}active{% endif %}">Home</a>
         <a href="{{ url_for('registration_page') }}" class="nav-link {% if active_page == 'registration' %}active{% endif %}">Passenger Registration</a>
-        <a href="{{ url_for('conductor_page') }}" class="nav-link {% if active_page == 'conductor' %}active{% endif %}">Conductor Ticketing</a>
+        <a href="{{ url_for('conductor_page') }}" class="nav-link {% if active_page == 'conductor' %}active{% endif %}">
+          Conductor Ticketing
+          {% if session.get('conductor_logged_in') %}
+            <span class="nav-badge">Signed In</span>
+          {% endif %}
+        </a>
         <a href="{{ url_for('admin_dashboard') }}" class="nav-link {% if active_page == 'admin' %}active{% endif %}">
           Emergency Admin
           {% if session.get('admin_logged_in') %}
@@ -41,6 +46,10 @@
         </a>
         {% if session.get('admin_logged_in') %}
           <form action="{{ url_for('admin_logout') }}" method="POST" class="inline-form">
+            <button type="submit" class="btn btn-outline-light btn-sm">Logout</button>
+          </form>
+        {% elif session.get('conductor_logged_in') %}
+          <form action="{{ url_for('conductor_logout') }}" method="POST" class="inline-form">
             <button type="submit" class="btn btn-outline-light btn-sm">Logout</button>
           </form>
         {% endif %}

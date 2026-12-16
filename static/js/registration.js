@@ -1,8 +1,9 @@
 /**
- * Section 1: Passenger Registration & Reference ID Search
+ * Section 1: Public Passenger Registration
+ * Displays ONLY the generated Reference ID and a success message after registration.
  */
 (function () {
-  const { escapeHtml, showAlert, hideAlert, fetchJson } = window.SmartTransit;
+  const { showAlert, hideAlert, fetchJson } = window.SmartTransit;
 
   const regForm = document.getElementById("registrationForm");
   const regFeedback = document.getElementById("regFeedback");
@@ -11,12 +12,6 @@
   const generatedRefSummary = document.getElementById("generatedRefSummary");
   const copyRefBtn = document.getElementById("copyRefBtn");
   const clearRegBtn = document.getElementById("clearRegBtn");
-
-  const searchForm = document.getElementById("passengerSearchForm");
-  const searchRefInput = document.getElementById("searchRefId");
-  const searchFeedback = document.getElementById("searchFeedback");
-  const searchResultBox = document.getElementById("searchResultBox");
-  const clearSearchBtn = document.getElementById("clearSearchBtn");
 
   function validateMobile(val) {
     const cleaned = (val || "").replace(/[\s\-()]+/g, "").replace(/^(\+91|91)/, "");
@@ -68,11 +63,10 @@
           body: JSON.stringify(payload),
         });
         generatedRefId.textContent = result.reference_id;
-        generatedRefSummary.textContent = `Registered ${result.full_name} on ${result.registered_at}. Use ${result.reference_id} at the Conductor ETM to issue tickets.`;
+        generatedRefSummary.textContent = `Registration successful! Your permanent Reference ID is ${result.reference_id}. Present this ID at bus boarding.`;
         regSuccessCard.classList.remove("hidden");
-        showAlert(regFeedback, `Success! Generated permanent Reference ID ${result.reference_id}.`, "success");
+        showAlert(regFeedback, `Registration successful! Reference ID: ${result.reference_id}`, "success");
         regForm.reset();
-        searchRefInput.value = result.reference_id;
       } catch (err) {
         showAlert(regFeedback, err.message);
       }
@@ -99,80 +93,4 @@
       regSuccessCard.classList.add("hidden");
     });
   }
-
-  async function runPassengerSearch(refId) {
-    hideAlert(searchFeedback);
-    searchResultBox.classList.add("hidden");
-    searchResultBox.innerHTML = "";
-
-    const cleaned = (refId || "").trim().toUpperCase();
-    if (!/^ST\d{4,}$/.test(cleaned)) {
-      return showAlert(searchFeedback, "Enter a valid Reference ID format (e.g., ST1001).");
-    }
-
-    try {
-      const data = await fetchJson(`/api/passengers/search?ref_id=${encodeURIComponent(cleaned)}`);
-      if (data.authorized) {
-        const contactsHtml = (data.emergency_contacts || [])
-          .map(
-            (c) => `
-              <div class="ec-item">
-                <strong>Contact ${escapeHtml(c.priority)} (${escapeHtml(c.relationship)}):</strong>
-                ${escapeHtml(c.contact_name)} &mdash; ${escapeHtml(c.contact_mobile)}
-              </div>
-            `
-          )
-          .join("");
-        searchResultBox.innerHTML = `
-          <div class="kv-list">
-            <div class="kv-row"><span>Reference ID</span><strong>${escapeHtml(data.reference_id)}</strong></div>
-            <div class="kv-row"><span>Status</span><span class="status-pill pill-green">${escapeHtml(data.status)}</span></div>
-            <div class="kv-row"><span>Full Name</span><strong>${escapeHtml(data.full_name)}</strong></div>
-            <div class="kv-row"><span>Age</span><span>${escapeHtml(data.age)}</span></div>
-            <div class="kv-row"><span>Mobile</span><span>${escapeHtml(data.mobile_number)}</span></div>
-            <div class="kv-row"><span>Registered On</span><span>${escapeHtml(data.registered_at)}</span></div>
-          </div>
-          <div class="ec-list" style="margin-top:10px;">${contactsHtml}</div>
-        `;
-      } else {
-        searchResultBox.innerHTML = `
-          <div class="kv-list">
-            <div class="kv-row"><span>Reference ID</span><strong>${escapeHtml(data.reference_id)}</strong></div>
-            <div class="kv-row"><span>Verification Status</span><span class="status-pill pill-green">${escapeHtml(data.status)}</span></div>
-            <div class="kv-row"><span>Passenger Name (Masked)</span><span>${escapeHtml(data.masked_name)}</span></div>
-            <div class="kv-row"><span>Mobile (Masked)</span><span>${escapeHtml(data.masked_mobile)}</span></div>
-            <div class="kv-row"><span>Registered On</span><span>${escapeHtml(data.registered_at)}</span></div>
-          </div>
-          <p class="privacy-subnote">${escapeHtml(data.privacy_notice)}</p>
-        `;
-      }
-      searchResultBox.classList.remove("hidden");
-    } catch (err) {
-      showAlert(searchFeedback, err.message);
-    }
-  }
-
-  if (searchForm) {
-    searchForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      runPassengerSearch(searchRefInput.value);
-    });
-  }
-
-  if (clearSearchBtn) {
-    clearSearchBtn.addEventListener("click", () => {
-      searchRefInput.value = "";
-      hideAlert(searchFeedback);
-      searchResultBox.classList.add("hidden");
-      searchResultBox.innerHTML = "";
-    });
-  }
-
-  document.querySelectorAll("[data-ref]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const ref = btn.getAttribute("data-ref");
-      searchRefInput.value = ref;
-      runPassengerSearch(ref);
-    });
-  });
 })();

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Access Denied (403) – SmartTransit{% endblock %}
+
+{% block content %}
+<section class="section-block">
+  <div class="container auth-container">
+    <div class="card auth-card" style="text-align:center;">
+      <span class="badge badge-outline">HTTP 403 &bull; Role-Based Access Control</span>
+      <h1 style="margin:12px 0 8px; color: var(--navy);">Access Denied</h1>
+      <p style="color: var(--text-muted);">
+        This section requires <strong>{{ required_role }}</strong> authorization.
+        You are currently signed in with the <strong>{{ current_role }}</strong> role.
+      </p>
+      <div class="form-actions" style="justify-content:center; margin-top:18px;">
+        <a href="{{ url_for('index') }}" class="btn btn-primary">Return to Home</a>
+        {% if current_role == 'conductor' %}
+          <a href="{{ url_for('conductor_page') }}" class="btn btn-secondary">Go to Conductor ETM</a>
+        {% elif current_role == 'admin' %}
+          <a href="{{ url_for('admin_dashboard') }}" class="btn btn-secondary">Go to Emergency Admin</a>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}

@@ -1,4 +1,4 @@
-"""Automated integration tests for SmartTransit backend, database, and privacy boundaries."""
+"""Automated integration and RBAC tests for SmartTransit across all three roles."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ def test_database_tables_seeded(client_and_db):
 
     expected = {
         "admins",
+        "conductors",
         "passengers",
         "emergency_contacts",
         "buses",
@@ -42,20 +43,37 @@ def test_database_tables_seeded(client_and_db):
     assert expected.issubset(tables)
 
 
-def test_pages_load(client_and_db):
+def test_role1_public_passenger_access_and_privacy(client_and_db):
     client, _ = client_and_db
+
+    # Public pages accessible
     assert client.get("/").status_code == 200
-    assert client.get("/registration").status_code == 200
-    assert client.get("/conductor").status_code == 200
+    reg_page = client.get("/registration")
+    assert reg_page.status_code == 200
+    assert b"passengerSearchForm" not in reg_page.data
+    assert client.get("/conductor/login").status_code == 200
     assert client.get("/admin/login").status_code == 200
-    # Unauthenticated /admin redirects to login
-    admin_resp = client.get("/admin", follow_redirects=False)
-    assert admin_resp.status_code == 302
-    assert "/admin/login" in admin_resp.headers["Location"]
 
+    # Protected HTML pages redirect unauthenticated users to respective logins
+    cond_redirect = client.get("/conductor", follow_redirects=False)
+    assert cond_redirect.status_code == 302
+    assert "/conductor/login" in cond_redirect.headers["Location"]
 
-def test_registration_validation_and_privacy(client_and_db):
-    client, _ = client_and_db
+    admin_redirect = client.get("/admin", follow_redirects=False)
+    assert admin_redirect.status_code == 302
+    assert "/admin/login" in admin_redirect.headers["Location"]
+
+    # Unauthenticated direct API probing is blocked (401)
+    assert client.get("/api/passengers/search?ref_id=ST1001").status_code == 401
+    assert client.get("/api/conductor/verify/ST1001").status_code == 401
+    assert client.get("/api/conductor/boardings").status_code == 401
+    assert client.get("/api/routes").status_code == 401
+    assert client.post("/api/routes/1/fare", json={"base_fare": 10, "per_stop_fare": 5}).status_code == 401
+    assert client.post("/api/conductor/issue-ticket", json={"reference_id": "ST1001"}).status_code == 401
+    assert client.post("/api/conductor/alighting/1", json={"alighting_status": "Alighted"}).status_code == 401
+    assert client.get("/api/admin/search").status_code == 401
+    assert client.post("/api/admin/notify", json={"journey_id": 1}).status_code == 401
+    assert client.get("/api/admin/notifications").status_code == 401
 
     # Missing consent fails
     bad_resp = client.post(
@@ -73,7 +91,7 @@ def test_registration_validation_and_privacy(client_and_db):
     )
     assert bad_resp.status_code == 400
 
-    # Valid registration generates ST1006
+    # Valid registration returns ONLY message and reference_id (no PII echoed)
     ok_resp = client.post(
         "/api/passengers/register",
         json={
@@ -91,36 +109,67 @@ def test_registration_validation_and_privacy(client_and_db):
     )
     assert ok_resp.status_code == 201
     data = ok_resp.get_json()
+    assert set(data.keys()) == {"message", "reference_id"}
     assert data["reference_id"] == "ST1006"
 
-    # Public search must NOT expose emergency contacts or full mobile
-    pub_search = client.get("/api/passengers/search?ref_id=ST1006")
-    assert pub_search.status_code == 200
-    pub_data = pub_search.get_json()
-    assert pub_data["authorized"] is False
-    assert "emergency_contacts" not in pub_data
-    assert "9000005101" not in str(pub_data)
-    assert "9000005201" not in str(pub_data)
+    # Duplicate mobile error must NOT leak existing passenger Reference ID
+    dup_resp = client.post(
+        "/api/passengers/register",
+        json={
+            "full_name": "Meera Duplicate",
+            "age": 24,
+            "mobile_number": "9000005101",
+            "ec1_name": "Ravi Krishnan",
+            "ec1_mobile": "9000005201",
+            "ec2_name": "Sunitha Krishnan",
+            "ec2_mobile": "9000005301",
+            "consent_accepted": True,
+        },
+    )
+    assert dup_resp.status_code == 409
+    assert "ST1006" not in dup_resp.get_json()["error"]
 
 
-def test_conductor_ticketing_fare_edit_and_alighting(client_and_db):
+def test_role2_conductor_min_data_and_admin_isolation(client_and_db):
     client, _ = client_and_db
 
-    # Verify passenger without exposing emergency contacts
+    # Invalid conductor login rejected
+    bad_login = client.post(
+        "/conductor/login",
+        data={"username": "conductor", "password": "wrong-password"},
+        follow_redirects=False,
+    )
+    assert bad_login.status_code == 200
+    assert b"Invalid conductor username or password" in bad_login.data
+
+    # Valid conductor login
+    ok_login = client.post(
+        "/conductor/login",
+        data={"username": "conductor", "password": "Conductor@2026"},
+        follow_redirects=False,
+    )
+    assert ok_login.status_code == 302
+    assert client.get("/conductor").status_code == 200
+
+    # Conductor verify returns minimum boarding data ONLY (no age, mobile, or emergency contacts)
     verify_resp = client.get("/api/conductor/verify/ST1001")
     assert verify_resp.status_code == 200
     verify_data = verify_resp.get_json()
     assert verify_data["verified"] is True
+    assert verify_data["reference_id"] == "ST1001"
+    assert verify_data["full_name"] == "Ananya Rao"
+    assert "age" not in verify_data
+    assert "mobile_number" not in verify_data
+    assert "masked_mobile" not in verify_data
     assert "emergency_contacts" not in verify_data
 
-    # Edit route 1 fare
+    # Edit route 1 fare & issue ticket
     fare_resp = client.post(
         "/api/routes/1/fare",
         json={"base_fare": 30, "per_stop_fare": 15},
     )
     assert fare_resp.status_code == 200
 
-    # Issue ticket (2 passengers from Vijayawada Central -> Mangalagiri = 2 hops => unit 30 + 30 = 60, total = 120)
     tkt_resp = client.post(
         "/api/conductor/issue-ticket",
         json={
@@ -140,6 +189,16 @@ def test_conductor_ticketing_fare_edit_and_alighting(client_and_db):
     assert ticket["ticket_id"] != ticket["reference_id"]
     assert ticket["total_fare"] == 120.0
     assert "emergency_contacts" not in ticket
+    assert "mobile_number" not in ticket
+    assert "age" not in ticket
+
+    # Boardings list exposes minimum boarding columns only
+    boardings_resp = client.get("/api/conductor/boardings")
+    assert boardings_resp.status_code == 200
+    first_boarding = boardings_resp.get_json()["boardings"][0]
+    assert "emergency_contacts" not in first_boarding
+    assert "mobile_number" not in first_boarding
+    assert "age" not in first_boarding
 
     # Mark alighted
     jp_id = ticket["journey_passenger_id"]
@@ -150,15 +209,18 @@ def test_conductor_ticketing_fare_edit_and_alighting(client_and_db):
     assert alight_resp.status_code == 200
     assert alight_resp.get_json()["alighting_status"] == "Alighted"
 
+    # Conductor MUST be blocked (403) from ALL Emergency Admin endpoints & full passenger search
+    assert client.get("/admin").status_code == 403
+    assert client.get("/api/admin/search").status_code == 403
+    assert client.get("/api/passengers/search?ref_id=ST1001").status_code == 403
+    assert client.post("/api/admin/notify", json={"journey_id": 1}).status_code == 403
+    assert client.get("/api/admin/notifications").status_code == 403
 
-def test_admin_auth_search_and_simulated_notifications(client_and_db):
+
+def test_role3_emergency_admin_access_and_conductor_isolation(client_and_db):
     client, _ = client_and_db
 
-    # Unauthenticated API access blocked
-    assert client.get("/api/admin/search").status_code == 401
-    assert client.post("/api/admin/notify", json={"journey_id": 1}).status_code == 401
-
-    # Invalid login rejected
+    # Invalid admin login rejected
     bad_login = client.post(
         "/admin/login",
         data={"username": "admin", "password": "wrong-password"},
@@ -167,15 +229,23 @@ def test_admin_auth_search_and_simulated_notifications(client_and_db):
     assert bad_login.status_code == 200
     assert b"Invalid username or password" in bad_login.data
 
-    # Valid login sets session
+    # Valid admin login sets admin role
     ok_login = client.post(
         "/admin/login",
         data={"username": "admin", "password": "SmartTransit@2026"},
         follow_redirects=False,
     )
     assert ok_login.status_code == 302
+    assert client.get("/admin").status_code == 200
 
-    # Authorized search returns full details + both emergency contacts
+    # Admin can access full passenger record + both emergency contacts
+    full_lookup = client.get("/api/passengers/search?ref_id=ST1001")
+    assert full_lookup.status_code == 200
+    lookup_data = full_lookup.get_json()
+    assert lookup_data["authorized"] is True
+    assert lookup_data["mobile_number"] == "9000001001"
+    assert len(lookup_data["emergency_contacts"]) == 2
+
     search_resp = client.get("/api/admin/search?reference_id=ST1001")
     assert search_resp.status_code == 200
     journeys = search_resp.get_json()["journeys"]
@@ -184,7 +254,7 @@ def test_admin_auth_search_and_simulated_notifications(client_and_db):
     assert p0["reference_id"] == "ST1001"
     assert len(p0["emergency_contacts"]) == 2
 
-    # Simulate notification with Pending status then transition to Failed
+    # Simulate notification & update status
     notify_resp = client.post(
         "/api/admin/notify",
         json={
@@ -206,3 +276,9 @@ def test_admin_auth_search_and_simulated_notifications(client_and_db):
     )
     assert upd_resp.status_code == 200
     assert upd_resp.get_json()["status"] == "Failed"
+
+    # Emergency Admin MUST be blocked (403) from Conductor ETM endpoints
+    assert client.get("/conductor").status_code == 403
+    assert client.get("/api/conductor/verify/ST1001").status_code == 403
+    assert client.post("/api/conductor/issue-ticket", json={"reference_id": "ST1001"}).status_code == 403
+    assert client.post("/api/routes/1/fare", json={"base_fare": 99, "per_stop_fare": 10}).status_code == 403

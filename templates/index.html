@@ -55,11 +55,11 @@
         <h3>Passenger Registration</h3>
         <p>
           Register passenger profile and two emergency contacts with explicit safety consent.
-          Generates a unique permanent Reference ID (<code>ST1001+</code>) and provides Reference ID status search.
+          Displays <strong>only</strong> the generated permanent Reference ID (<code>ST1001+</code>) and success message.
         </p>
         <ul class="module-points">
           <li>Validated name, age &amp; 10-digit mobile inputs</li>
-          <li>Two distinct emergency contacts stored securely</li>
+          <li>Zero personal records shown on public screen</li>
           <li>No Aadhaar or government ID numbers collected</li>
         </ul>
         <span class="module-cta">Open Registration &rarr;</span>
@@ -69,13 +69,13 @@
         <div class="module-icon">02</div>
         <h3>Conductor Ticketing</h3>
         <p>
-          Electronic Ticket Machine (ETM) interface to verify Reference IDs, calculate route fares,
+          Role-protected Electronic Ticket Machine (ETM) to verify Reference IDs, calculate route fares,
           issue printable tickets, confirm boarding, and record passenger alighting.
         </p>
         <ul class="module-points">
-          <li>Editable demo fare table for regional routes</li>
-          <li>Unique Ticket IDs &amp; thermal-style print view</li>
-          <li>Zero exposure of emergency contact numbers</li>
+          <li>Requires authenticated Conductor login</li>
+          <li>Shows minimum boarding info (Ref ID &amp; Name only)</li>
+          <li>Age, mobile &amp; emergency contacts remain hidden</li>
         </ul>
         <span class="module-cta">Launch Conductor ETM &rarr;</span>
       </a>
@@ -88,7 +88,7 @@
           Search journeys by Bus Number, Trip ID, or Reference ID and simulate family alerts.
         </p>
         <ul class="module-points">
-          <li>Authorized view of passenger &amp; emergency contacts</li>
+          <li>Exclusive authorized view of full passenger records</li>
           <li>Search by Bus No, Trip ID, or Reference ID</li>
           <li>Simulated alert statuses: Pending, Sent, Failed</li>
         </ul>
@@ -102,15 +102,15 @@
   <div class="container">
     <div class="info-banner">
       <div>
-        <h3>Demo &amp; Privacy Notice</h3>
+        <h3>Demo &amp; Role-Based Access Notice</h3>
         <p>
           This application is a simulated college prototype using fictional passenger, bus, and route data.
-          Sample Reference IDs <code>ST1001</code> &ndash; <code>ST1005</code> and demo buses
-          <code>ST-DEMO-1042</code>, <code>ST-DEMO-2088</code> are pre-loaded for testing.
+          Conductor and Emergency Admin portals enforce strict backend session and role checks.
         </p>
       </div>
       <div class="info-banner-actions">
-        <a href="{{ url_for('registration_page') }}" class="btn btn-primary">Register New Passenger</a>
+        <a href="{{ url_for('registration_page') }}" class="btn btn-primary">Register Passenger</a>
+        <a href="{{ url_for('conductor_login') }}" class="btn btn-secondary">Conductor Sign In</a>
         <a href="{{ url_for('admin_login') }}" class="btn btn-secondary">Admin Sign In</a>
       </div>
     </div>

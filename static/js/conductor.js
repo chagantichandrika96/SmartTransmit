@@ -116,11 +116,15 @@
       verifiedRef = data.reference_id;
       verifiedBox.innerHTML = `
         Verified: <strong>${escapeHtml(data.reference_id)}</strong> &mdash;
-        ${escapeHtml(data.full_name)} (Age ${escapeHtml(data.age)}, Mobile ${escapeHtml(data.masked_mobile)})
+        ${escapeHtml(data.full_name)} (${escapeHtml(data.registration_status || "Verified")})
       `;
       verifiedBox.classList.remove("hidden");
       lcdStatus.textContent = "VERIFIED";
     } catch (err) {
+      if (err.status === 401) {
+        window.location.href = "/conductor/login";
+        return;
+      }
       lcdStatus.textContent = "NOT FOUND";
       showAlert(etmFeedback, err.message);
     }

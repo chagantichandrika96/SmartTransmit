@@ -47,6 +47,15 @@ def create_tables(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS conductors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            assigned_bus TEXT NOT NULL DEFAULT 'ST-DEMO-1042',
+            created_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS passengers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             reference_id TEXT NOT NULL UNIQUE,
@@ -214,6 +223,22 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
                 generate_password_hash("SmartTransit@2026"),
                 "Demo Safety Coordinator",
                 "Emergency Control Officer (Demo)",
+                _now_str(-300),
+            ),
+        )
+
+    conductor_count = conn.execute("SELECT COUNT(*) FROM conductors").fetchone()[0]
+    if conductor_count == 0:
+        conn.execute(
+            """
+            INSERT INTO conductors (username, password_hash, full_name, assigned_bus, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                "conductor",
+                generate_password_hash("Conductor@2026"),
+                "Demo Bus Conductor",
+                "ST-DEMO-1042",
                 _now_str(-300),
             ),
         )

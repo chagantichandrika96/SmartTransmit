@@ -157,16 +157,48 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def db() -> Any:
         return get_connection(app.config["DATABASE_PATH"])
 
-    def admin_required(fn: Callable[..., Any]) -> Callable[..., Any]:
-        @wraps(fn)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not session.get("admin_logged_in"):
-                if request.path.startswith("/api/"):
-                    return jsonify({"error": "Unauthorized. Admin login is required."}), 401
-                return redirect(url_for("admin_login", next=request.path))
-            return fn(*args, **kwargs)
+    def _forbidden_page(required_role: str):
+        role_label = "Emergency Admin" if required_role == "admin" else "Conductor"
+        return (
+            render_template(
+                "forbidden.html",
+                required_role=role_label,
+                current_role=session.get("user_role", "public"),
+                active_page="",
+            ),
+            403,
+        )
 
-        return wrapper
+    def role_required(required_role: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Enforce backend role-based access control on both HTML pages and JSON APIs."""
+
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            @wraps(fn)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                current_role = session.get("user_role")
+                is_api = request.path.startswith("/api/")
+
+                if not current_role:
+                    if is_api:
+                        label = "Emergency Admin" if required_role == "admin" else "Conductor"
+                        return jsonify({"error": f"Unauthorized. {label} login is required."}), 401
+                    login_endpoint = "admin_login" if required_role == "admin" else "conductor_login"
+                    return redirect(url_for(login_endpoint, next=request.path))
+
+                if current_role != required_role:
+                    if is_api:
+                        label = "Emergency Admin" if required_role == "admin" else "Conductor"
+                        return jsonify({"error": f"Forbidden. {label} role is required."}), 403
+                    return _forbidden_page(required_role)
+
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        return decorator
+
+    admin_required = role_required("admin")
+    conductor_required = role_required("conductor")
 
     # ------------------------------------------------------------------
     # Page Routes
@@ -192,7 +224,50 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def registration_page():
         return render_template("registration.html", active_page="registration")
 
+    @app.route("/conductor/login", methods=["GET", "POST"])
+    def conductor_login():
+        if session.get("user_role") == "conductor":
+            return redirect(url_for("conductor_page"))
+
+        error = None
+        if request.method == "POST":
+            username = (request.form.get("username") or "").strip()
+            password = request.form.get("password") or ""
+
+            if not username or not password:
+                error = "Please enter both conductor username and password."
+            else:
+                conn = db()
+                try:
+                    conductor = conn.execute(
+                        "SELECT * FROM conductors WHERE username = ?", (username,)
+                    ).fetchone()
+                finally:
+                    conn.close()
+
+                if conductor and check_password_hash(conductor["password_hash"], password):
+                    session.clear()
+                    session["user_role"] = "conductor"
+                    session["conductor_logged_in"] = True
+                    session["conductor_id"] = conductor["id"]
+                    session["conductor_username"] = conductor["username"]
+                    session["conductor_full_name"] = conductor["full_name"]
+                    session["conductor_assigned_bus"] = conductor["assigned_bus"]
+                    next_url = request.args.get("next") or url_for("conductor_page")
+                    if not next_url.startswith("/"):
+                        next_url = url_for("conductor_page")
+                    return redirect(next_url)
+                error = "Invalid conductor username or password."
+
+        return render_template("conductor_login.html", error=error, active_page="conductor")
+
+    @app.route("/conductor/logout", methods=["GET", "POST"])
+    def conductor_logout():
+        session.clear()
+        return redirect(url_for("conductor_login"))
+
     @app.route("/conductor")
+    @conductor_required
     def conductor_page():
         conn = db()
         try:
@@ -214,7 +289,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
     @app.route("/admin/login", methods=["GET", "POST"])
     def admin_login():
-        if session.get("admin_logged_in"):
+        if session.get("user_role") == "admin":
             return redirect(url_for("admin_dashboard"))
 
         error = None
@@ -235,6 +310,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
                 if admin and check_password_hash(admin["password_hash"], password):
                     session.clear()
+                    session["user_role"] = "admin"
                     session["admin_logged_in"] = True
                     session["admin_id"] = admin["id"]
                     session["admin_username"] = admin["username"]
@@ -281,7 +357,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         )
 
     # ------------------------------------------------------------------
-    # Section 1 API: Passenger Registration & Restricted Search
+    # Section 1 API: Passenger Registration & Admin-Only Record Lookup
     # ------------------------------------------------------------------
 
     @app.route("/api/passengers/register", methods=["POST"])
@@ -294,17 +370,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         conn = db()
         try:
             existing = conn.execute(
-                "SELECT reference_id FROM passengers WHERE mobile_number = ?",
+                "SELECT id FROM passengers WHERE mobile_number = ?",
                 (cleaned["mobile_number"],),
             ).fetchone()
             if existing:
                 return (
                     jsonify(
                         {
-                            "error": (
-                                f"A passenger with this mobile number is already registered "
-                                f"(Reference ID: {existing['reference_id']})."
-                            )
+                            "error": "A passenger with this mobile number is already registered."
                         }
                     ),
                     409,
@@ -355,20 +428,21 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         finally:
             conn.close()
 
+        # Public registration returns ONLY the Reference ID and success message (no PII)
         return (
             jsonify(
                 {
                     "message": "Passenger registered successfully.",
                     "reference_id": ref_id,
-                    "full_name": cleaned["full_name"],
-                    "registered_at": ts,
                 }
             ),
             201,
         )
 
     @app.route("/api/passengers/search", methods=["GET"])
+    @admin_required
     def api_search_passenger():
+        """Restricted to authenticated Emergency Admin users only."""
         ref_id = (request.args.get("ref_id") or "").strip().upper()
         if not REF_ID_REGEX.match(ref_id):
             return jsonify({"error": "Enter a valid Reference ID format (e.g., ST1001)."}), 400
@@ -382,51 +456,34 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             if not passenger:
                 return jsonify({"error": f"No passenger found with Reference ID {ref_id}."}), 404
 
-            is_admin = bool(session.get("admin_logged_in"))
-            if is_admin:
-                contacts = [
-                    dict(c)
-                    for c in conn.execute(
-                        "SELECT priority, contact_name, contact_mobile, relationship FROM emergency_contacts WHERE passenger_id = ? ORDER BY priority",
-                        (passenger["id"],),
-                    ).fetchall()
-                ]
-                return jsonify(
-                    {
-                        "authorized": True,
-                        "reference_id": passenger["reference_id"],
-                        "status": "Verified & Active",
-                        "full_name": passenger["full_name"],
-                        "age": passenger["age"],
-                        "mobile_number": passenger["mobile_number"],
-                        "registered_at": passenger["created_at"],
-                        "emergency_contacts": contacts,
-                    }
-                )
-
-            # Public registration search: strictly protect full PII and emergency contacts
+            contacts = [
+                dict(c)
+                for c in conn.execute(
+                    "SELECT priority, contact_name, contact_mobile, relationship FROM emergency_contacts WHERE passenger_id = ? ORDER BY priority",
+                    (passenger["id"],),
+                ).fetchall()
+            ]
             return jsonify(
                 {
-                    "authorized": False,
+                    "authorized": True,
                     "reference_id": passenger["reference_id"],
-                    "status": "Registered & Active",
-                    "masked_name": _mask_name(passenger["full_name"]),
-                    "masked_mobile": _mask_mobile(passenger["mobile_number"]),
+                    "status": "Verified & Active",
+                    "full_name": passenger["full_name"],
+                    "age": passenger["age"],
+                    "mobile_number": passenger["mobile_number"],
                     "registered_at": passenger["created_at"],
-                    "privacy_notice": (
-                        "Passenger details and emergency contacts are restricted to authorized "
-                        "Emergency Admin personnel."
-                    ),
+                    "emergency_contacts": contacts,
                 }
             )
         finally:
             conn.close()
 
     # ------------------------------------------------------------------
-    # Section 2 API: Conductor Ticketing & ETM Operations
+    # Section 2 API: Conductor Ticketing & ETM Operations (Role-Protected)
     # ------------------------------------------------------------------
 
     @app.route("/api/conductor/verify/<ref_id>", methods=["GET"])
+    @conductor_required
     def api_conductor_verify(ref_id: str):
         normalized = ref_id.strip().upper()
         if not REF_ID_REGEX.match(normalized):
@@ -435,7 +492,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         conn = db()
         try:
             passenger = conn.execute(
-                "SELECT reference_id, full_name, age, mobile_number FROM passengers WHERE reference_id = ?",
+                "SELECT reference_id, full_name FROM passengers WHERE reference_id = ?",
                 (normalized,),
             ).fetchone()
         finally:
@@ -444,18 +501,18 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         if not passenger:
             return jsonify({"error": f"Reference ID {normalized} is not registered."}), 404
 
-        # Never expose emergency contacts on conductor screens
+        # Return ONLY the minimum passenger info required for boarding verification
         return jsonify(
             {
                 "verified": True,
                 "reference_id": passenger["reference_id"],
                 "full_name": passenger["full_name"],
-                "age": passenger["age"],
-                "masked_mobile": _mask_mobile(passenger["mobile_number"]),
+                "registration_status": "Verified",
             }
         )
 
     @app.route("/api/routes", methods=["GET"])
+    @conductor_required
     def api_get_routes():
         conn = db()
         try:
@@ -470,6 +527,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         return jsonify({"routes": routes})
 
     @app.route("/api/routes/<int:route_id>/fare", methods=["POST"])
+    @conductor_required
     def api_update_route_fare(route_id: int):
         payload = request.get_json(silent=True) or {}
         try:
@@ -506,6 +564,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         )
 
     @app.route("/api/conductor/calculate-fare", methods=["POST"])
+    @conductor_required
     def api_calculate_fare():
         payload = request.get_json(silent=True) or {}
         try:
@@ -545,6 +604,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         )
 
     @app.route("/api/conductor/issue-ticket", methods=["POST"])
+    @conductor_required
     def api_issue_ticket():
         payload = request.get_json(silent=True) or {}
         ref_id = (payload.get("reference_id") or "").strip().upper()
@@ -693,6 +753,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         )
 
     @app.route("/api/conductor/boardings", methods=["GET"])
+    @conductor_required
     def api_conductor_boardings():
         bus_id = request.args.get("bus_id", type=int)
         conn = db()
@@ -734,6 +795,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         return jsonify({"boardings": rows})
 
     @app.route("/api/conductor/alighting/<int:jp_id>", methods=["POST"])
+    @conductor_required
     def api_update_alighting(jp_id: int):
         payload = request.get_json(silent=True) or {}
         target_status = payload.get("alighting_status", "Alighted")

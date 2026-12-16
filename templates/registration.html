@@ -6,11 +6,11 @@
   <div class="container">
     <div class="page-header-row">
       <div>
-        <span class="badge badge-blue">Section 1 &bull; Passenger Onboarding</span>
+        <span class="badge badge-blue">Section 1 &bull; Public Passenger Onboarding</span>
         <h1>Passenger Registration &amp; Reference ID</h1>
         <p>Create a permanent safety Reference ID for electronic ticketing. Never enter Aadhaar or real sensitive IDs.</p>
       </div>
-      <a href="{{ url_for('conductor_page') }}" class="btn btn-secondary">Go to Conductor ETM &rarr;</a>
+      <div class="privacy-chip">Privacy Lock: Personal Records Hidden on Public Page</div>
     </div>
   </div>
 </section>
@@ -29,14 +29,16 @@
       <div id="regSuccessCard" class="ref-success-box hidden">
         <div class="ref-success-top">
           <div>
-            <small>Permanent Passenger Reference ID</small>
+            <small>Your Permanent Passenger Reference ID</small>
             <div class="ref-code-display" id="generatedRefId">ST1006</div>
           </div>
           <button type="button" id="copyRefBtn" class="btn btn-secondary btn-sm">Copy ID</button>
         </div>
-        <p id="generatedRefSummary"></p>
+        <p id="generatedRefSummary">
+          Registration successful. Save this Reference ID for bus boarding.
+        </p>
         <p class="privacy-subnote">
-          Emergency contact details have been encrypted in storage access and are visible only inside the authorized Emergency Admin Dashboard.
+          For your privacy, no personal details or emergency contacts are displayed on this public screen.
         </p>
       </div>
 
@@ -110,37 +112,33 @@
       </form>
     </div>
 
-    <!-- Search Registered Passenger Card -->
+    <!-- Privacy & Role-Based Access Info Panel -->
     <div class="side-stack">
-      <div class="card">
+      <div class="card privacy-card">
         <div class="card-header">
-          <h2>Find Registered Passenger</h2>
-          <span class="badge badge-blue">Reference ID Lookup</span>
+          <h2>Privacy &amp; Role Isolation</h2>
+          <span class="badge badge-blue">Zero Public Exposure</span>
         </div>
         <p class="card-desc">
-          Verify whether a permanent Reference ID (e.g., <code>ST1001</code>) is active.
-          For privacy protection, full passenger profiles and emergency contacts are only shown to authorized Emergency Admins.
+          To protect passenger safety and prevent unauthorized record lookup, registered passenger profiles cannot be searched or viewed on public screens.
         </p>
-
-        <form id="passengerSearchForm" class="search-row">
-          <input type="text" id="searchRefId" placeholder="Enter Reference ID (e.g., ST1001)" maxlength="20" required />
-          <button type="submit" class="btn btn-primary">Search</button>
-          <button type="button" class="btn btn-ghost" id="clearSearchBtn">Clear</button>
-        </form>
-
-        <div id="searchFeedback" class="alert hidden" role="alert"></div>
-        <div id="searchResultBox" class="result-panel hidden"></div>
-      </div>
-
-      <div class="card privacy-card">
-        <h3>Sample Demo Reference IDs</h3>
-        <p class="card-desc">Click any sample ID to test lookup verification:</p>
-        <div class="chip-group">
-          <button type="button" class="ref-chip" data-ref="ST1001">ST1001</button>
-          <button type="button" class="ref-chip" data-ref="ST1002">ST1002</button>
-          <button type="button" class="ref-chip" data-ref="ST1003">ST1003</button>
-          <button type="button" class="ref-chip" data-ref="ST1004">ST1004</button>
-          <button type="button" class="ref-chip" data-ref="ST1005">ST1005</button>
+        <div class="kv-list">
+          <div class="kv-row">
+            <span>Public / Passenger</span>
+            <strong>Registration &amp; Reference ID Only</strong>
+          </div>
+          <div class="kv-row">
+            <span>Bus Conductor</span>
+            <strong>Minimum Boarding Info Only</strong>
+          </div>
+          <div class="kv-row">
+            <span>Emergency Admin</span>
+            <strong>Authorized Full Records</strong>
+          </div>
+        </div>
+        <div class="form-actions" style="margin-top: 16px;">
+          <a href="{{ url_for('conductor_login') }}" class="btn btn-secondary btn-sm">Conductor Login</a>
+          <a href="{{ url_for('admin_login') }}" class="btn btn-primary btn-sm">Emergency Admin Login</a>
         </div>
       </div>
     </div>

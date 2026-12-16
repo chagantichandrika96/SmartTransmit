@@ -10,10 +10,10 @@ A responsive college prototype web application built with **Python Flask**, **SQ
    - Live SQLite metrics and three large navigation cards for Passenger Registration, Conductor Ticketing, and Emergency Management.
 2. **Passenger Registration (`/registration`)**
    - Validated passenger form (full name, age, 10-digit mobile number, two distinct emergency contacts, and mandatory safety consent checkbox).
-   - Generates a unique permanent **Reference ID** (e.g., `ST1001`, `ST1006`).
-   - Reference ID search shows verification status with masked details for public users while restricting full passenger & emergency contact data to authorized Emergency Admins.
-3. **Conductor Ticketing (`/conductor`)**
-   - Electronic Ticket Machine (ETM) interface with Reference ID verification (emergency contacts remain hidden).
+   - Displays **only** the generated permanent **Reference ID** (e.g., `ST1006`) and a success message. No personal details or registered passenger records are exposed on public pages.
+3. **Conductor Ticketing (`/conductor` & `/conductor/login`)**
+   - Protected by Flask sessions (`conductors` table).
+   - Electronic Ticket Machine (ETM) interface displaying **only** minimum boarding verification details (`reference_id`, `full_name`, `registration_status`) — passenger age, mobile numbers, and emergency contacts remain hidden.
    - Bus, route, boarding point, destination, passenger count, and live fare calculation.
    - Editable demo fare table persisted to SQLite (`routes` table).
    - Unique journey-specific **Ticket ID** (`TKT-YYYYMMDD-XXXX`) distinct from permanent Reference ID (`STxxxx`).
@@ -21,14 +21,15 @@ A responsive college prototype web application built with **Python Flask**, **SQ
    - Boarding confirmation and Onboard / Alighted status toggles persisted in SQLite.
 4. **Emergency Admin Dashboard (`/admin` & `/admin/login`)**
    - Protected by Flask sessions and Werkzeug-hashed passwords (`admins` table).
+   - Exclusive authorized access to complete passenger records, mobile numbers, and both emergency contacts.
    - Search journeys by **Bus Number**, **Trip ID**, or **Passenger Reference ID**.
-   - Authorized view of linked passenger details and both emergency contacts.
    - Simulated family notification workflow with `Pending`, `Simulated Sent`, and `Failed` statuses stored in `notification_logs`.
 
 ## Database Schema (SQLite)
 
 Automatically initialized and seeded with fictional demo records on first run (`smarttransit.db`):
 - `admins`
+- `conductors`
 - `passengers`
 - `emergency_contacts`
 - `buses`
@@ -40,9 +41,12 @@ Automatically initialized and seeded with fictional demo records on first run (`
 
 ## Demo Credentials & Sample Data
 
+- **Conductor Login URL:** `http://127.0.0.1:5000/conductor/login`
+  - **Username:** `conductor`
+  - **Password:** `Conductor@2026`
 - **Admin Login URL:** `http://127.0.0.1:5000/admin/login`
-- **Demo Admin Username:** `admin`
-- **Demo Admin Password:** `SmartTransit@2026`
+  - **Username:** `admin`
+  - **Password:** `SmartTransit@2026`
 - **Sample Passenger Reference IDs:** `ST1001`, `ST1002`, `ST1003`, `ST1004`, `ST1005`
 - **Sample Demo Buses:** `ST-DEMO-1042`, `ST-DEMO-2088`, `ST-DEMO-3315`, `ST-DEMO-4109`
 - **Sample Trip IDs:** `TRP-1042-001`, `TRP-2088-001`

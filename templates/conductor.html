@@ -6,11 +6,11 @@
   <div class="container">
     <div class="page-header-row">
       <div>
-        <span class="badge badge-blue">Section 2 &bull; Electronic Bus Ticket Machine</span>
+        <span class="badge badge-blue">Section 2 &bull; Protected Conductor Terminal</span>
         <h1>Conductor Ticketing &amp; Boarding Console</h1>
-        <p>Verify passenger Reference IDs, calculate route fares, issue printable tickets, and track boarding/alighting status.</p>
+        <p>Signed in as <strong>{{ session.get('conductor_full_name', 'Conductor') }}</strong>. Verify boarding Reference IDs, calculate route fares, and issue tickets.</p>
       </div>
-      <div class="privacy-chip">Privacy Lock: Emergency Contacts Hidden on Conductor Terminal</div>
+      <div class="privacy-chip">Minimum Info Only: Age, Mobile &amp; Emergency Contacts Hidden</div>
     </div>
   </div>
 </section>

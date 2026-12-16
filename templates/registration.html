@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block title %}Passenger Registration – SmartTransit{% endblock %}
+
+{% block content %}
+<section class="page-header">
+  <div class="container">
+    <div class="page-header-row">
+      <div>
+        <span class="badge badge-blue">Section 1 &bull; Passenger Onboarding</span>
+        <h1>Passenger Registration &amp; Reference ID</h1>
+        <p>Create a permanent safety Reference ID for electronic ticketing. Never enter Aadhaar or real sensitive IDs.</p>
+      </div>
+      <a href="{{ url_for('conductor_page') }}" class="btn btn-secondary">Go to Conductor ETM &rarr;</a>
+    </div>
+  </div>
+</section>
+
+<section class="section-block">
+  <div class="container two-col-layout">
+    <!-- Registration Form Card -->
+    <div class="card">
+      <div class="card-header">
+        <h2>New Passenger Registration</h2>
+        <span class="badge badge-outline">Fictional Demo Data Only</span>
+      </div>
+
+      <div id="regFeedback" class="alert hidden" role="alert"></div>
+
+      <div id="regSuccessCard" class="ref-success-box hidden">
+        <div class="ref-success-top">
+          <div>
+            <small>Permanent Passenger Reference ID</small>
+            <div class="ref-code-display" id="generatedRefId">ST1006</div>
+          </div>
+          <button type="button" id="copyRefBtn" class="btn btn-secondary btn-sm">Copy ID</button>
+        </div>
+        <p id="generatedRefSummary"></p>
+        <p class="privacy-subnote">
+          Emergency contact details have been encrypted in storage access and are visible only inside the authorized Emergency Admin Dashboard.
+        </p>
+      </div>
+
+      <form id="registrationForm" novalidate>
+        <div class="form-section-title">Passenger Details</div>
+        <div class="form-grid">
+          <div class="form-group span-2">
+            <label for="fullName">Full Name <span class="req">*</span></label>
+            <input type="text" id="fullName" name="full_name" placeholder="e.g., Meera Krishnan" required maxlength="80" />
+          </div>
+
+          <div class="form-group">
+            <label for="age">Age <span class="req">*</span></label>
+            <input type="number" id="age" name="age" min="1" max="120" placeholder="e.g., 24" required />
+          </div>
+
+          <div class="form-group">
+            <label for="mobileNumber">Mobile Number (10 digits) <span class="req">*</span></label>
+            <input type="tel" id="mobileNumber" name="mobile_number" placeholder="e.g., 9000004101" required maxlength="14" />
+          </div>
+        </div>
+
+        <div class="form-section-title">Emergency Contact 1 (Primary)</div>
+        <div class="form-grid three-col">
+          <div class="form-group">
+            <label for="ec1Name">Contact 1 Name <span class="req">*</span></label>
+            <input type="text" id="ec1Name" name="ec1_name" placeholder="e.g., Ravi Krishnan" required maxlength="80" />
+          </div>
+          <div class="form-group">
+            <label for="ec1Mobile">Contact 1 Mobile <span class="req">*</span></label>
+            <input type="tel" id="ec1Mobile" name="ec1_mobile" placeholder="e.g., 9000004201" required maxlength="14" />
+          </div>
+          <div class="form-group">
+            <label for="ec1Relationship">Relationship</label>
+            <input type="text" id="ec1Relationship" name="ec1_relationship" placeholder="e.g., Father / Spouse" maxlength="40" value="Family" />
+          </div>
+        </div>
+
+        <div class="form-section-title">Emergency Contact 2 (Secondary)</div>
+        <div class="form-grid three-col">
+          <div class="form-group">
+            <label for="ec2Name">Contact 2 Name <span class="req">*</span></label>
+            <input type="text" id="ec2Name" name="ec2_name" placeholder="e.g., Sunitha Krishnan" required maxlength="80" />
+          </div>
+          <div class="form-group">
+            <label for="ec2Mobile">Contact 2 Mobile <span class="req">*</span></label>
+            <input type="tel" id="ec2Mobile" name="ec2_mobile" placeholder="e.g., 9000004301" required maxlength="14" />
+          </div>
+          <div class="form-group">
+            <label for="ec2Relationship">Relationship</label>
+            <input type="text" id="ec2Relationship" name="ec2_relationship" placeholder="e.g., Mother / Friend" maxlength="40" value="Guardian" />
+          </div>
+        </div>
+
+        <div class="consent-box">
+          <label class="checkbox-label">
+            <input type="checkbox" id="consentAccepted" name="consent_accepted" required />
+            <span>
+              <strong>Safety &amp; Privacy Consent (Demo Prototype):</strong>
+              I consent to storing my fictional/demo name, age, mobile number, and two emergency contacts in this
+              SmartTransit prototype database so authorized emergency administrators can view them during a bus
+              incident and simulate safety notifications. No Aadhaar or government ID numbers are collected.
+            </span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary" id="registerSubmitBtn">Register &amp; Generate Reference ID</button>
+          <button type="button" class="btn btn-ghost" id="clearRegBtn">Clear Form</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Search Registered Passenger Card -->
+    <div class="side-stack">
+      <div class="card">
+        <div class="card-header">
+          <h2>Find Registered Passenger</h2>
+          <span class="badge badge-blue">Reference ID Lookup</span>
+        </div>
+        <p class="card-desc">
+          Verify whether a permanent Reference ID (e.g., <code>ST1001</code>) is active.
+          For privacy protection, full passenger profiles and emergency contacts are only shown to authorized Emergency Admins.
+        </p>
+
+        <form id="passengerSearchForm" class="search-row">
+          <input type="text" id="searchRefId" placeholder="Enter Reference ID (e.g., ST1001)" maxlength="20" required />
+          <button type="submit" class="btn btn-primary">Search</button>
+          <button type="button" class="btn btn-ghost" id="clearSearchBtn">Clear</button>
+        </form>
+
+        <div id="searchFeedback" class="alert hidden" role="alert"></div>
+        <div id="searchResultBox" class="result-panel hidden"></div>
+      </div>
+
+      <div class="card privacy-card">
+        <h3>Sample Demo Reference IDs</h3>
+        <p class="card-desc">Click any sample ID to test lookup verification:</p>
+        <div class="chip-group">
+          <button type="button" class="ref-chip" data-ref="ST1001">ST1001</button>
+          <button type="button" class="ref-chip" data-ref="ST1002">ST1002</button>
+          <button type="button" class="ref-chip" data-ref="ST1003">ST1003</button>
+          <button type="button" class="ref-chip" data-ref="ST1004">ST1004</button>
+          <button type="button" class="ref-chip" data-ref="ST1005">ST1005</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/registration.js') }}"></script>
+{% endblock %}

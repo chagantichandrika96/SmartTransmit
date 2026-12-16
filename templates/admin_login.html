@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Emergency Admin Login – SmartTransit{% endblock %}
+
+{% block content %}
+<section class="section-block">
+  <div class="container auth-container">
+    <div class="card auth-card">
+      <div class="auth-header">
+        <span class="badge badge-blue">Protected Section &bull; Demo Mode</span>
+        <h1>Emergency Admin Login</h1>
+        <p>Sign in with authorized coordinator credentials to access journey manifests, passenger profiles, emergency contacts, and simulated family notifications.</p>
+      </div>
+
+      {% if error %}
+        <div class="alert alert-error" role="alert">{{ error }}</div>
+      {% endif %}
+
+      <form method="POST" action="{{ url_for('admin_login', next=request.args.get('next', '')) }}" class="auth-form">
+        <div class="form-group">
+          <label for="username">Coordinator Username</label>
+          <input type="text" id="username" name="username" placeholder="Enter admin username" required autocomplete="username" />
+        </div>
+
+        <div class="form-group">
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" placeholder="Enter password" required autocomplete="current-password" />
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Sign In to Emergency Portal</button>
+      </form>
+
+      <div class="demo-creds-box">
+        <div class="demo-creds-title">Prototype Demo Credentials</div>
+        <div class="demo-creds-row">
+          <span>Username: <code>admin</code></span>
+          <span>Password: <code>SmartTransit@2026</code></span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="fillDemoCredsBtn">Auto-Fill Demo Credentials</button>
+      </div>
+
+      <p class="auth-footnote">
+        Simulated College Prototype Portal &bull; Passwords are salted and hashed with Werkzeug &bull; Protected via Flask HTTP-only sessions.
+      </p>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  document.getElementById("fillDemoCredsBtn")?.addEventListener("click", () => {
+    document.getElementById("username").value = "admin";
+    document.getElementById("password").value = "SmartTransit@2026";
+  });
+</script>
+{% endblock %}

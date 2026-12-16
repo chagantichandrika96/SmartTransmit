@@ -1,0 +1,310 @@
+{% extends "base.html" %}
+{% block title %}Conductor Ticketing (ETM) – SmartTransit{% endblock %}
+
+{% block content %}
+<section class="page-header no-print">
+  <div class="container">
+    <div class="page-header-row">
+      <div>
+        <span class="badge badge-blue">Section 2 &bull; Electronic Bus Ticket Machine</span>
+        <h1>Conductor Ticketing &amp; Boarding Console</h1>
+        <p>Verify passenger Reference IDs, calculate route fares, issue printable tickets, and track boarding/alighting status.</p>
+      </div>
+      <div class="privacy-chip">Privacy Lock: Emergency Contacts Hidden on Conductor Terminal</div>
+    </div>
+  </div>
+</section>
+
+<section class="section-block">
+  <div class="container etm-workspace">
+    <!-- Electronic Ticket Machine Console -->
+    <div class="etm-device no-print">
+      <div class="etm-bezel-top">
+        <div class="etm-brand">
+          <span class="etm-dot"></span>
+          <span>SMARTTRANSIT ETM-v2</span>
+        </div>
+        <span class="etm-mode">DEMO TERMINAL</span>
+      </div>
+
+      <div class="etm-lcd-screen">
+        <div class="etm-lcd-row">
+          <span>STATUS: <strong id="etmLcdStatus">READY</strong></span>
+          <span>TRIP: <strong id="etmLcdTrip">AUTO-LINK</strong></span>
+        </div>
+        <div class="etm-lcd-fare">
+          <div>
+            <small>ESTIMATED FARE</small>
+            <div class="lcd-amount" id="lcdTotalFare">&#8377;0.00</div>
+          </div>
+          <div class="lcd-breakdown">
+            <div>Unit: <span id="lcdUnitFare">&#8377;0.00</span></div>
+            <div>Pax: <span id="lcdPaxCount">1</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="etmFeedback" class="alert hidden" role="alert"></div>
+
+      <form id="etmTicketForm" class="etm-form" novalidate>
+        <!-- Reference ID Verification -->
+        <div class="etm-field-group">
+          <label for="etmRefId">1. Passenger Reference ID <span class="req">*</span></label>
+          <div class="search-row">
+            <input type="text" id="etmRefId" placeholder="e.g., ST1001" maxlength="20" required />
+            <button type="button" id="verifyRefBtn" class="btn btn-secondary">Verify ID</button>
+          </div>
+          <div class="quick-ref-bar">
+            <span>Quick Demo:</span>
+            <button type="button" class="ref-chip small-chip" data-etm-ref="ST1001">ST1001</button>
+            <button type="button" class="ref-chip small-chip" data-etm-ref="ST1002">ST1002</button>
+            <button type="button" class="ref-chip small-chip" data-etm-ref="ST1003">ST1003</button>
+            <button type="button" class="ref-chip small-chip" data-etm-ref="ST1004">ST1004</button>
+            <button type="button" class="ref-chip small-chip" data-etm-ref="ST1005">ST1005</button>
+          </div>
+          <div id="verifiedPassengerBox" class="verified-box hidden"></div>
+        </div>
+
+        <!-- Bus & Route Selection -->
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="etmBusId">2. Bus Number <span class="req">*</span></label>
+            <select id="etmBusId" required>
+              {% for bus in buses %}
+                <option value="{{ bus.id }}">{{ bus.bus_number }} ({{ bus.bus_type }})</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="etmRouteId">3. Route <span class="req">*</span></label>
+            <select id="etmRouteId" required>
+              {% for route in routes %}
+                <option value="{{ route.id }}">{{ route.route_code }} &ndash; {{ route.route_name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <!-- Boarding & Destination Stops -->
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="etmBoardingPoint">4. Boarding Point <span class="req">*</span></label>
+            <select id="etmBoardingPoint" required></select>
+          </div>
+
+          <div class="form-group">
+            <label for="etmDestination">5. Destination <span class="req">*</span></label>
+            <select id="etmDestination" required></select>
+          </div>
+        </div>
+
+        <!-- Passenger Count & Boarding Confirmation -->
+        <div class="form-grid align-center">
+          <div class="form-group">
+            <label for="etmPassengerCount">6. Passenger Count <span class="req">*</span></label>
+            <div class="stepper">
+              <button type="button" id="paxMinus" class="stepper-btn" aria-label="Decrease passengers">&minus;</button>
+              <input type="number" id="etmPassengerCount" min="1" max="10" value="1" required />
+              <button type="button" id="paxPlus" class="stepper-btn" aria-label="Increase passengers">+</button>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="checkbox-label etm-check">
+              <input type="checkbox" id="etmBoardingConfirmed" checked />
+              <span><strong>Confirm Boarding</strong> (Record passenger onboard immediately)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-actions etm-actions">
+          <button type="submit" class="btn btn-primary btn-lg" id="issueTicketBtn">Issue &amp; Save Ticket</button>
+          <button type="button" class="btn btn-ghost" id="clearEtmBtn">Clear</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Live Printable Ticket Receipt -->
+    <div class="ticket-preview-column">
+      <div class="card ticket-wrapper">
+        <div class="card-header no-print">
+          <h2>Printable Ticket Receipt</h2>
+          <button type="button" id="printTicketBtn" class="btn btn-primary btn-sm" disabled>Print Ticket</button>
+        </div>
+
+        <div id="ticketEmptyState" class="ticket-placeholder no-print">
+          <div class="placeholder-icon">&#127915;</div>
+          <p>Verify a passenger Reference ID and click <strong>Issue &amp; Save Ticket</strong> to generate a printable SmartTransit bus ticket.</p>
+        </div>
+
+        <div id="printableTicket" class="thermal-ticket hidden" aria-live="polite">
+          <div class="ticket-head">
+            <div class="ticket-logo">SMARTTRANSIT</div>
+            <div class="ticket-sub">SIMULATED E-TICKET RECEIPT (DEMO)</div>
+          </div>
+          <div class="ticket-divider"></div>
+          <div class="ticket-kv">
+            <span>Ticket ID:</span>
+            <strong id="tktTicketId">--</strong>
+          </div>
+          <div class="ticket-kv">
+            <span>Trip ID:</span>
+            <strong id="tktTripId">--</strong>
+          </div>
+          <div class="ticket-kv">
+            <span>Date / Time:</span>
+            <span id="tktIssuedAt">--</span>
+          </div>
+          <div class="ticket-divider"></div>
+          <div class="ticket-kv">
+            <span>Reference ID:</span>
+            <strong id="tktRefId">--</strong>
+          </div>
+          <div class="ticket-kv">
+            <span>Passenger:</span>
+            <span id="tktPassengerName">--</span>
+          </div>
+          <div class="ticket-kv">
+            <span>Bus Number:</span>
+            <strong id="tktBusNumber">--</strong>
+          </div>
+          <div class="ticket-kv">
+            <span>Route:</span>
+            <span id="tktRouteName">--</span>
+          </div>
+          <div class="ticket-route-box">
+            <div>
+              <small>BOARDING</small>
+              <strong id="tktBoarding">--</strong>
+            </div>
+            <div class="route-arrow">&rarr;</div>
+            <div>
+              <small>DESTINATION</small>
+              <strong id="tktDestination">--</strong>
+            </div>
+          </div>
+          <div class="ticket-kv">
+            <span>Passengers:</span>
+            <strong id="tktPaxCount">1</strong>
+          </div>
+          <div class="ticket-kv">
+            <span>Boarding Status:</span>
+            <span class="status-pill pill-green" id="tktBoardingStatus">Boarded</span>
+          </div>
+          <div class="ticket-divider"></div>
+          <div class="ticket-total-row">
+            <span>TOTAL FARE</span>
+            <strong id="tktTotalFare">&#8377;0.00</strong>
+          </div>
+          <div class="ticket-foot">
+            Permanent Reference ID differs from journey Ticket ID.<br />
+            Emergency contacts protected (Admin access only).
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Editable Demo Fare Table -->
+<section class="section-block no-print">
+  <div class="container">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>Editable Demo Fare Table</h2>
+          <p class="card-desc">Adjust base fare or per-stop fare for any demo route. Changes save to SQLite and update ETM fare calculation immediately.</p>
+        </div>
+        <span class="badge badge-outline">Formula: Base Fare + (Stops &times; Per-Stop Fare)</span>
+      </div>
+
+      <div id="fareTableFeedback" class="alert hidden" role="alert"></div>
+
+      <div class="table-responsive">
+        <table class="data-table" id="fareTable">
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Route Name</th>
+              <th>Stops</th>
+              <th>Base Fare (&#8377;)</th>
+              <th>Per-Stop Fare (&#8377;)</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="fareTableBody">
+            {% for route in routes %}
+              <tr data-route-id="{{ route.id }}">
+                <td><strong>{{ route.route_code }}</strong></td>
+                <td>{{ route.route_name }}</td>
+                <td class="stops-cell">{{ route.stops | join(' &rarr; ') }}</td>
+                <td>
+                  <input type="number" class="table-input base-fare-input" min="0" step="1" value="{{ route.base_fare | round(2) }}" />
+                </td>
+                <td>
+                  <input type="number" class="table-input stop-fare-input" min="0" step="1" value="{{ route.per_stop_fare | round(2) }}" />
+                </td>
+                <td>
+                  <button type="button" class="btn btn-secondary btn-sm save-fare-btn">Save Fare</button>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Boarding Confirmation & Alighting Roster -->
+<section class="section-block no-print">
+  <div class="container">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>Boarding Confirmation &amp; Alighting Status</h2>
+          <p class="card-desc">Manage active journey passengers for the selected bus or across all buses. Mark passengers as Alighted upon reaching their stop.</p>
+        </div>
+        <div class="header-controls">
+          <label class="checkbox-label">
+            <input type="checkbox" id="filterBySelectedBus" />
+            <span>Selected Bus Only</span>
+          </label>
+          <button type="button" id="refreshBoardingsBtn" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div id="boardingTableFeedback" class="alert hidden" role="alert"></div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Ticket ID</th>
+              <th>Trip ID</th>
+              <th>Ref ID</th>
+              <th>Passenger</th>
+              <th>Bus</th>
+              <th>Segment</th>
+              <th>Pax / Fare</th>
+              <th>Boarding</th>
+              <th>Alighting Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="boardingsTableBody">
+            <tr><td colspan="10" class="empty-cell">Loading boardings...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script id="routesSeedData" type="application/json">{{ routes | tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/conductor.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}SmartTransit – Home Dashboard{% endblock %}
+
+{% block content %}
+<section class="hero-section">
+  <div class="container">
+    <div class="hero-card">
+      <div class="hero-copy">
+        <span class="badge badge-blue">Simulated Transport Safety Portal</span>
+        <h1>SmartTransit &ndash; Passenger Safety &amp; Emergency Management</h1>
+        <p>
+          A unified prototype connecting one-time passenger safety registration with electronic bus ticketing
+          and session-protected emergency coordination. Permanent passenger Reference IDs stay separate from
+          journey-specific Ticket IDs, while emergency contacts remain strictly accessible only to authorized admins.
+        </p>
+        <div class="hero-highlights">
+          <span class="pill-item">Permanent Reference IDs (e.g. ST1001)</span>
+          <span class="pill-item">Electronic Ticket Machine (ETM)</span>
+          <span class="pill-item">Role-Isolated Emergency Contacts</span>
+        </div>
+      </div>
+
+      <div class="hero-stats">
+        <div class="stat-tile">
+          <span class="stat-value">{{ stats.passengers }}</span>
+          <span class="stat-label">Registered Passengers</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-value">{{ stats.buses }}</span>
+          <span class="stat-label">Demo Fleet Buses</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-value">{{ stats.active_journeys }}</span>
+          <span class="stat-label">Active Journeys</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-value">{{ stats.tickets }}</span>
+          <span class="stat-label">Tickets Issued</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section-block">
+  <div class="container">
+    <div class="section-heading">
+      <h2>System Modules</h2>
+      <p>Select a module below to register passengers, issue electronic bus tickets, or manage emergency alerts.</p>
+    </div>
+
+    <div class="module-grid">
+      <a href="{{ url_for('registration_page') }}" class="module-card">
+        <div class="module-icon">01</div>
+        <h3>Passenger Registration</h3>
+        <p>
+          Register passenger profile and two emergency contacts with explicit safety consent.
+          Generates a unique permanent Reference ID (<code>ST1001+</code>) and provides Reference ID status search.
+        </p>
+        <ul class="module-points">
+          <li>Validated name, age &amp; 10-digit mobile inputs</li>
+          <li>Two distinct emergency contacts stored securely</li>
+          <li>No Aadhaar or government ID numbers collected</li>
+        </ul>
+        <span class="module-cta">Open Registration &rarr;</span>
+      </a>
+
+      <a href="{{ url_for('conductor_page') }}" class="module-card">
+        <div class="module-icon">02</div>
+        <h3>Conductor Ticketing</h3>
+        <p>
+          Electronic Ticket Machine (ETM) interface to verify Reference IDs, calculate route fares,
+          issue printable tickets, confirm boarding, and record passenger alighting.
+        </p>
+        <ul class="module-points">
+          <li>Editable demo fare table for regional routes</li>
+          <li>Unique Ticket IDs &amp; thermal-style print view</li>
+          <li>Zero exposure of emergency contact numbers</li>
+        </ul>
+        <span class="module-cta">Launch Conductor ETM &rarr;</span>
+      </a>
+
+      <a href="{{ url_for('admin_dashboard') }}" class="module-card module-card-accent">
+        <div class="module-icon">03</div>
+        <h3>Emergency Management</h3>
+        <p>
+          Protected Emergency Admin Dashboard with hashed credentials and Flask sessions.
+          Search journeys by Bus Number, Trip ID, or Reference ID and simulate family alerts.
+        </p>
+        <ul class="module-points">
+          <li>Authorized view of passenger &amp; emergency contacts</li>
+          <li>Search by Bus No, Trip ID, or Reference ID</li>
+          <li>Simulated alert statuses: Pending, Sent, Failed</li>
+        </ul>
+        <span class="module-cta">Open Emergency Portal &rarr;</span>
+      </a>
+    </div>
+  </div>
+</section>
+
+<section class="section-block">
+  <div class="container">
+    <div class="info-banner">
+      <div>
+        <h3>Demo &amp; Privacy Notice</h3>
+        <p>
+          This application is a simulated college prototype using fictional passenger, bus, and route data.
+          Sample Reference IDs <code>ST1001</code> &ndash; <code>ST1005</code> and demo buses
+          <code>ST-DEMO-1042</code>, <code>ST-DEMO-2088</code> are pre-loaded for testing.
+        </p>
+      </div>
+      <div class="info-banner-actions">
+        <a href="{{ url_for('registration_page') }}" class="btn btn-primary">Register New Passenger</a>
+        <a href="{{ url_for('admin_login') }}" class="btn btn-secondary">Admin Sign In</a>
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+{% block title %}Emergency Admin Dashboard – SmartTransit{% endblock %}
+
+{% block content %}
+<section class="page-header">
+  <div class="container">
+    <div class="page-header-row">
+      <div>
+        <span class="badge badge-blue">Section 3 &bull; Authorized Emergency Control</span>
+        <h1>Emergency Management Dashboard</h1>
+        <p>
+          Signed in as <strong>{{ session.get('admin_full_name', 'Admin') }}</strong> ({{ session.get('admin_role', 'Coordinator') }}).
+          Access passenger manifests and emergency contacts strictly for safety incidents.
+        </p>
+      </div>
+      <div class="demo-mode-badge">
+        DEMO MODE &bull; SIMULATED PORTAL
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section-block">
+  <div class="container">
+    <div class="demo-warning-banner">
+      <strong>SIMULATED NOTIFICATION NOTICE (DEMO MODE):</strong>
+      This college prototype simulates emergency family notifications in the local database only.
+      It does <strong>not</strong> send real SMS messages, place phone calls, contact real individuals, or connect to APSRTC/government systems.
+    </div>
+
+    <!-- Search Filters -->
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>Search Journeys &amp; Linked Passengers</h2>
+          <p class="card-desc">Search by Bus Number, Trip ID, or Passenger Reference ID. Leave blank to inspect all active/recent journeys.</p>
+        </div>
+        <span class="badge badge-outline">Emergency Contacts Authorized View</span>
+      </div>
+
+      <form id="adminSearchForm" class="admin-search-grid">
+        <div class="form-group">
+          <label for="searchBusNumber">Bus Number</label>
+          <input type="text" id="searchBusNumber" list="demoBusesList" placeholder="e.g., ST-DEMO-1042" />
+          <datalist id="demoBusesList">
+            {% for b in buses %}
+              <option value="{{ b.bus_number }}">{{ b.bus_type }}</option>
+            {% endfor %}
+          </datalist>
+        </div>
+
+        <div class="form-group">
+          <label for="searchTripId">Trip ID</label>
+          <input type="text" id="searchTripId" list="demoTripsList" placeholder="e.g., TRP-1042-001" />
+          <datalist id="demoTripsList">
+            {% for t in trips %}
+              <option value="{{ t.trip_id }}">{{ t.bus_number }} &ndash; {{ t.route_name }}</option>
+            {% endfor %}
+          </datalist>
+        </div>
+
+        <div class="form-group">
+          <label for="adminSearchRefId">Passenger Reference ID</label>
+          <input type="text" id="adminSearchRefId" placeholder="e.g., ST1001" />
+        </div>
+
+        <div class="form-actions align-end">
+          <button type="submit" class="btn btn-primary">Search Records</button>
+          <button type="button" class="btn btn-ghost" id="clearAdminSearchBtn">Clear</button>
+        </div>
+      </form>
+
+      <div id="adminSearchFeedback" class="alert hidden" role="alert"></div>
+    </div>
+
+    <!-- Journey Results & Linked Passengers + Emergency Contacts -->
+    <div id="journeysResultsContainer" class="journeys-stack">
+      <div class="card"><p class="empty-cell">Loading journey records...</p></div>
+    </div>
+
+    <!-- Simulated Family Notification Composer Panel (Modal / Drawer) -->
+    <div id="notifyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="notifyModalTitle">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <span class="badge badge-blue">DEMO MODE SIMULATION</span>
+            <h3 id="notifyModalTitle">Simulate Family Notification</h3>
+          </div>
+          <button type="button" class="modal-close" id="closeNotifyModal" aria-label="Close">&times;</button>
+        </div>
+
+        <div id="notifyModalFeedback" class="alert hidden" role="alert"></div>
+
+        <form id="simulateNotifyForm">
+          <input type="hidden" id="notifyJourneyId" />
+          <input type="hidden" id="notifyPassengerId" />
+
+          <div class="notify-target-summary" id="notifyTargetSummary"></div>
+
+          <div class="form-group">
+            <label for="notifyAlertType">Incident / Alert Type</label>
+            <select id="notifyAlertType" required>
+              <option value="Bus Breakdown / Delay (Demo)">Bus Breakdown / Delay (Demo)</option>
+              <option value="Medical Assistance Alert (Demo)">Medical Assistance Alert (Demo)</option>
+              <option value="Route Diversion / Safety Check (Demo)">Route Diversion / Safety Check (Demo)</option>
+              <option value="Emergency Dispatch Advisory (Demo)">Emergency Dispatch Advisory (Demo)</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="notifySimStatus">Simulated Delivery Outcome</label>
+            <select id="notifySimStatus" required>
+              <option value="Simulated Sent">Simulated Sent (Demo Success)</option>
+              <option value="Pending">Pending (Queued in Demo)</option>
+              <option value="Failed">Failed (Simulated Gateway Error)</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="notifyCustomNote">Optional Demo Advisory Note</label>
+            <textarea id="notifyCustomNote" rows="2" maxlength="200" placeholder="e.g., Relief bus dispatched to Mangalagiri checkpoint."></textarea>
+          </div>
+
+          <p class="privacy-subnote">
+            Simulation only: logs are saved to SQLite <code>notification_logs</code>. No real SMS or calls are triggered.
+          </p>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Record Simulated Notification</button>
+            <button type="button" class="btn btn-ghost" id="cancelNotifyModal">Cancel</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Simulated Notification Logs Table -->
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>Simulated Notification Logs <span class="badge badge-outline">DEMO ONLY</span></h2>
+          <p class="card-desc">Audit trail of simulated emergency contact notifications. You can switch status between Pending, Simulated Sent, and Failed to test retry workflows.</p>
+        </div>
+        <button type="button" id="refreshLogsBtn" class="btn btn-secondary btn-sm">Refresh Logs</button>
+      </div>
+
+      <div id="logsFeedback" class="alert hidden" role="alert"></div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Trip / Ref ID</th>
+              <th>Emergency Contact</th>
+              <th>Alert Type</th>
+              <th>Simulated Message</th>
+              <th>Status</th>
+              <th>Demo Action</th>
+            </tr>
+          </thead>
+          <tbody id="notificationLogsBody">
+            <tr><td colspan="7" class="empty-cell">Loading notification logs...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/admin.js') }}"></script>
+{% endblock %}

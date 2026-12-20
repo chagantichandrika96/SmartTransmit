@@ -34,13 +34,18 @@
         </div>
         <div class="etm-lcd-fare">
           <div>
-            <small>ESTIMATED FARE</small>
+            <small>FINAL PAYABLE</small>
             <div class="lcd-amount" id="lcdTotalFare">&#8377;0.00</div>
           </div>
           <div class="lcd-breakdown">
-            <div>Unit: <span id="lcdUnitFare">&#8377;0.00</span></div>
-            <div>Pax: <span id="lcdPaxCount">1</span></div>
+            <div>Normal: <span id="lcdNormalFare">&#8377;0.00</span></div>
+            <div>Concession: <span id="lcdConcession">&#8377;0.00</span></div>
+            <div>Unit: <span id="lcdUnitFare">&#8377;0.00</span> | Pax: <span id="lcdPaxCount">1</span></div>
           </div>
+        </div>
+        <div class="etm-lcd-row" style="border-bottom:none; border-top:1px solid rgba(255,255,255,0.18); margin:10px 0 0; padding:8px 0 0;">
+          <span>CATEGORY: <strong id="lcdSchemeName">General Passenger</strong></span>
+          <span id="lcdSchemeStatus">Normal Fare</span>
         </div>
       </div>
 
@@ -71,7 +76,7 @@
             <label for="etmBusId">2. Bus Number <span class="req">*</span></label>
             <select id="etmBusId" required>
               {% for bus in buses %}
-                <option value="{{ bus.id }}">{{ bus.bus_number }} ({{ bus.bus_type }})</option>
+                <option value="{{ bus.id }}">{{ bus.bus_number }} ({{ bus.service_category or bus.bus_type }})</option>
               {% endfor %}
             </select>
           </div>
@@ -99,27 +104,47 @@
           </div>
         </div>
 
-        <!-- Passenger Count & Boarding Confirmation -->
-        <div class="form-grid align-center">
+        <!-- Passenger Category / Concession Type & Passenger Count -->
+        <div class="form-grid">
           <div class="form-group">
-            <label for="etmPassengerCount">6. Passenger Count <span class="req">*</span></label>
+            <label for="etmPassengerCategory">6. Passenger Category / Concession Type <span class="req">*</span></label>
+            <select id="etmPassengerCategory" required>
+              <option value="GENERAL">General Passenger</option>
+              <option value="STREE_SHAKTI">Sri Shakti</option>
+              <option value="DIVYANGA_SHAKTI">Handicapped / Divyangjan</option>
+              <option value="SENIOR_CITIZEN">Senior Citizen</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="etmPassengerCount">7. Passenger Count <span class="req">*</span></label>
             <div class="stepper">
               <button type="button" id="paxMinus" class="stepper-btn" aria-label="Decrease passengers">&minus;</button>
               <input type="number" id="etmPassengerCount" min="1" max="10" value="1" required />
               <button type="button" id="paxPlus" class="stepper-btn" aria-label="Increase passengers">+</button>
             </div>
           </div>
+        </div>
 
-          <div class="form-group">
-            <label class="checkbox-label etm-check">
-              <input type="checkbox" id="etmBoardingConfirmed" checked />
-              <span><strong>Confirm Boarding</strong> (Record passenger onboard immediately)</span>
-            </label>
+        <!-- Fare Summary Before Printing & Boarding Confirmation -->
+        <div class="result-panel" id="farePreviewPanel" style="margin: 8px 0 14px;">
+          <div class="kv-list">
+            <div class="kv-row"><span>Normal Fare</span><strong id="previewNormalFare">&#8377;0.00</strong></div>
+            <div class="kv-row"><span>Passenger Category</span><strong id="previewCategory">General Passenger</strong></div>
+            <div class="kv-row"><span>Concession / Discount</span><strong id="previewDiscount">&#8377;0.00</strong></div>
+            <div class="kv-row"><span>Final Payable Amount</span><strong id="previewPayable">&#8377;0.00</strong></div>
           </div>
         </div>
 
+        <div class="form-group">
+          <label class="checkbox-label etm-check">
+            <input type="checkbox" id="etmBoardingConfirmed" checked />
+            <span><strong>Confirm Boarding</strong> (Record passenger onboard immediately)</span>
+          </label>
+        </div>
+
         <div class="form-actions etm-actions">
-          <button type="submit" class="btn btn-primary btn-lg" id="issueTicketBtn">Issue &amp; Save Ticket</button>
+          <button type="submit" class="btn btn-primary btn-lg" id="issueTicketBtn">Generate Ticket</button>
           <button type="button" class="btn btn-ghost" id="clearEtmBtn">Clear</button>
         </div>
       </form>
@@ -135,12 +160,12 @@
 
         <div id="ticketEmptyState" class="ticket-placeholder no-print">
           <div class="placeholder-icon">&#127915;</div>
-          <p>Verify a passenger Reference ID and click <strong>Issue &amp; Save Ticket</strong> to generate a printable SmartTransit bus ticket.</p>
+          <p>Enter a Passenger Reference ID, select Route &amp; Passenger Category, and click <strong>Generate Ticket</strong> to preview and print.</p>
         </div>
 
         <div id="printableTicket" class="thermal-ticket hidden" aria-live="polite">
           <div class="ticket-head">
-            <div class="ticket-logo">SMARTTRANSIT</div>
+            <div class="ticket-logo">SMARTTRANSIT / APSRTC PROTOTYPE</div>
             <div class="ticket-sub">SIMULATED E-TICKET RECEIPT (DEMO)</div>
           </div>
           <div class="ticket-divider"></div>
@@ -189,12 +214,27 @@
             <strong id="tktPaxCount">1</strong>
           </div>
           <div class="ticket-kv">
+            <span>Passenger Category:</span>
+            <strong id="tktSchemeName">General Passenger</strong>
+          </div>
+          <div class="ticket-kv">
+            <span>Normal Fare:</span>
+            <span id="tktNormalFare">&#8377;0.00</span>
+          </div>
+          <div class="ticket-kv">
+            <span>Discount / Concession:</span>
+            <span id="tktConcession">&#8377;0.00</span>
+          </div>
+          <div class="ticket-kv">
             <span>Boarding Status:</span>
             <span class="status-pill pill-green" id="tktBoardingStatus">Boarded</span>
           </div>
           <div class="ticket-divider"></div>
+          <div id="tktFreeTravelBanner" class="alert alert-success hidden" style="text-align:center; font-weight:800; margin:8px 0;">
+            FREE TRAVEL &ndash; PAYABLE AMOUNT: &#8377;0
+          </div>
           <div class="ticket-total-row">
-            <span>TOTAL FARE</span>
+            <span>FINAL PAYABLE AMOUNT</span>
             <strong id="tktTotalFare">&#8377;0.00</strong>
           </div>
           <div class="ticket-foot">
@@ -287,7 +327,7 @@
               <th>Passenger</th>
               <th>Bus</th>
               <th>Segment</th>
-              <th>Pax / Fare</th>
+              <th>Scheme &amp; Fare Breakdown</th>
               <th>Boarding</th>
               <th>Alighting Status</th>
               <th>Action</th>

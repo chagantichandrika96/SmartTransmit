@@ -83,6 +83,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             bus_number TEXT NOT NULL UNIQUE,
             bus_type TEXT NOT NULL,
+            service_category TEXT NOT NULL DEFAULT 'Express',
             capacity INTEGER NOT NULL DEFAULT 45,
             status TEXT NOT NULL DEFAULT 'Active'
         );
@@ -125,6 +126,12 @@ def create_tables(conn: sqlite3.Connection) -> None:
             passenger_count INTEGER NOT NULL CHECK(passenger_count >= 1),
             unit_fare REAL NOT NULL CHECK(unit_fare >= 0),
             total_fare REAL NOT NULL CHECK(total_fare >= 0),
+            scheme_code TEXT NOT NULL DEFAULT 'NONE',
+            scheme_name TEXT NOT NULL DEFAULT 'Standard Fare',
+            normal_fare REAL NOT NULL DEFAULT 0,
+            concession_amount REAL NOT NULL DEFAULT 0,
+            final_payable_amount REAL NOT NULL DEFAULT 0,
+            escort_applied INTEGER NOT NULL DEFAULT 0,
             issued_at TEXT NOT NULL,
             FOREIGN KEY (journey_id) REFERENCES journeys(id),
             FOREIGN KEY (passenger_id) REFERENCES passengers(id)
@@ -142,6 +149,12 @@ def create_tables(conn: sqlite3.Connection) -> None:
             boarding_time TEXT NOT NULL,
             alighting_status TEXT NOT NULL DEFAULT 'Onboard' CHECK(alighting_status IN ('Onboard', 'Alighted')),
             alighting_time TEXT,
+            scheme_code TEXT NOT NULL DEFAULT 'NONE',
+            scheme_name TEXT NOT NULL DEFAULT 'Standard Fare',
+            normal_fare REAL NOT NULL DEFAULT 0,
+            concession_amount REAL NOT NULL DEFAULT 0,
+            final_payable_amount REAL NOT NULL DEFAULT 0,
+            escort_applied INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (journey_id) REFERENCES journeys(id),
             FOREIGN KEY (ticket_id) REFERENCES tickets(id),
             FOREIGN KEY (passenger_id) REFERENCES passengers(id)
@@ -164,8 +177,104 @@ def create_tables(conn: sqlite3.Connection) -> None:
             FOREIGN KEY (journey_id) REFERENCES journeys(id),
             FOREIGN KEY (passenger_id) REFERENCES passengers(id)
         );
+
+        CREATE TABLE IF NOT EXISTS travel_schemes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scheme_code TEXT NOT NULL UNIQUE,
+            scheme_name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            eligible_services_json TEXT NOT NULL,
+            default_concession_pct REAL NOT NULL CHECK(default_concession_pct >= 0 AND default_concession_pct <= 100),
+            other_services_concession_pct REAL NOT NULL DEFAULT 0 CHECK(other_services_concession_pct >= 0 AND other_services_concession_pct <= 100),
+            eligibility_rules_json TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS passenger_scheme_benefits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            passenger_id INTEGER NOT NULL,
+            reference_id TEXT NOT NULL,
+            scheme_code TEXT NOT NULL,
+            beneficiary_category TEXT NOT NULL,
+            id_proof_type TEXT NOT NULL,
+            pass_reference TEXT,
+            sadarem_id TEXT,
+            pass_valid_until TEXT,
+            other_service_concession_pct REAL NOT NULL DEFAULT 0 CHECK(other_service_concession_pct >= 0 AND other_service_concession_pct <= 100),
+            escort_eligible INTEGER NOT NULL DEFAULT 0 CHECK(escort_eligible IN (0, 1)),
+            verification_status TEXT NOT NULL DEFAULT 'Pending Demo Verification' CHECK(verification_status IN ('Pending Demo Verification', 'Demo Verified', 'Rejected', 'Expired')),
+            verified_by TEXT,
+            verified_at TEXT,
+            notes TEXT,
+            is_demo_verification INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (passenger_id) REFERENCES passengers(id) ON DELETE CASCADE,
+            FOREIGN KEY (scheme_code) REFERENCES travel_schemes(scheme_code),
+            UNIQUE (passenger_id, scheme_code)
+        );
+
+        CREATE TABLE IF NOT EXISTS scheme_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_username TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            target_entity TEXT NOT NULL,
+            old_value TEXT,
+            new_value TEXT,
+            reason TEXT,
+            created_at TEXT NOT NULL
+        );
         """
     )
+    _apply_additive_migrations(conn)
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> bool:
+    """Add a column safely to an existing SQLite table if missing."""
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        return True
+    return False
+
+
+def _apply_additive_migrations(conn: sqlite3.Connection) -> None:
+    """Ensure existing databases receive new additive columns without altering existing records."""
+    _ensure_column(conn, "buses", "service_category", "TEXT NOT NULL DEFAULT 'Express'")
+
+    t_added = _ensure_column(conn, "tickets", "scheme_code", "TEXT NOT NULL DEFAULT 'NONE'")
+    _ensure_column(conn, "tickets", "scheme_name", "TEXT NOT NULL DEFAULT 'Standard Fare'")
+    _ensure_column(conn, "tickets", "normal_fare", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "tickets", "concession_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "tickets", "final_payable_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "tickets", "escort_applied", "INTEGER NOT NULL DEFAULT 0")
+    if t_added:
+        conn.execute(
+            """
+            UPDATE tickets
+            SET normal_fare = total_fare,
+                final_payable_amount = total_fare
+            WHERE normal_fare = 0 AND total_fare > 0
+            """
+        )
+
+    jp_added = _ensure_column(conn, "journey_passengers", "scheme_code", "TEXT NOT NULL DEFAULT 'NONE'")
+    _ensure_column(conn, "journey_passengers", "scheme_name", "TEXT NOT NULL DEFAULT 'Standard Fare'")
+    _ensure_column(conn, "journey_passengers", "normal_fare", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "journey_passengers", "concession_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "journey_passengers", "final_payable_amount", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "journey_passengers", "escort_applied", "INTEGER NOT NULL DEFAULT 0")
+    if jp_added:
+        conn.execute(
+            """
+            UPDATE journey_passengers
+            SET normal_fare = COALESCE((SELECT total_fare FROM tickets WHERE tickets.id = journey_passengers.ticket_id), 0),
+                final_payable_amount = COALESCE((SELECT total_fare FROM tickets WHERE tickets.id = journey_passengers.ticket_id), 0)
+            WHERE normal_fare = 0
+            """
+        )
 
 
 def generate_next_reference_id(conn: sqlite3.Connection) -> str:
@@ -350,16 +459,16 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
 
     # Fictional demo buses
     demo_buses = [
-        ("ST-DEMO-1042", "Express AC", 45, "Active"),
-        ("ST-DEMO-2088", "Metro Deluxe", 50, "Active"),
-        ("ST-DEMO-3315", "Intercity Express", 48, "Active"),
-        ("ST-DEMO-4109", "Campus Shuttle", 36, "Active"),
+        ("ST-DEMO-1042", "Express AC", "Express AC", 45, "Active"),
+        ("ST-DEMO-2088", "Metro Deluxe", "Metro Deluxe", 50, "Active"),
+        ("ST-DEMO-3315", "Intercity Express", "Express", 48, "Active"),
+        ("ST-DEMO-4109", "Campus Shuttle", "City Ordinary", 36, "Active"),
     ]
     bus_ids = {}
-    for bus_num, btype, cap, status in demo_buses:
+    for bus_num, btype, scat, cap, status in demo_buses:
         cur = conn.execute(
-            "INSERT INTO buses (bus_number, bus_type, capacity, status) VALUES (?, ?, ?, ?)",
-            (bus_num, btype, cap, status),
+            "INSERT INTO buses (bus_number, bus_type, service_category, capacity, status) VALUES (?, ?, ?, ?, ?)",
+            (bus_num, btype, scat, cap, status),
         )
         bus_ids[bus_num] = cur.lastrowid
 
@@ -525,11 +634,13 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             """
             INSERT INTO tickets (
                 ticket_id, journey_id, passenger_id, reference_id, bus_number,
-                route_name, boarding_point, destination, passenger_count, unit_fare, total_fare, issued_at
+                route_name, boarding_point, destination, passenger_count, unit_fare, total_fare,
+                scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, escort_applied,
+                issued_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NONE', 'Standard Fare', ?, 0, ?, 0, ?)
             """,
-            (tkt_id, jid, pid, ref_id, bus_num, rname, bpoint, dest, pcount, ufare, tfare, issued_at),
+            (tkt_id, jid, pid, ref_id, bus_num, rname, bpoint, dest, pcount, ufare, tfare, tfare, tfare, issued_at),
         )
         t_row_id = tcur.lastrowid
         alighted_at = _now_str(alight_offset) if alight_offset is not None else None
@@ -537,11 +648,12 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             """
             INSERT INTO journey_passengers (
                 journey_id, ticket_id, passenger_id, boarding_point, destination,
-                passenger_count, boarding_confirmed, boarding_time, alighting_status, alighting_time
+                passenger_count, boarding_confirmed, boarding_time, alighting_status, alighting_time,
+                scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, escort_applied
             )
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'NONE', 'Standard Fare', ?, 0, ?, 0)
             """,
-            (jid, t_row_id, pid, bpoint, dest, pcount, issued_at, alight_status, alighted_at),
+            (jid, t_row_id, pid, bpoint, dest, pcount, issued_at, alight_status, alighted_at, tfare, tfare),
         )
 
     # Seed one simulated notification log entry for demo visibility
@@ -569,6 +681,207 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
     )
 
 
+def seed_schemes_data(conn: sqlite3.Connection) -> None:
+    """Idempotently seed APSRTC-inspired demo travel schemes, service categories, and demo enrollments."""
+    # Ensure existing seeded buses carry accurate service_category tags without modifying IDs
+    category_map = {
+        "ST-DEMO-1042": "Express AC",
+        "ST-DEMO-2088": "Metro Deluxe",
+        "ST-DEMO-3315": "Express",
+        "ST-DEMO-4109": "City Ordinary",
+    }
+    for bus_num, scat in category_map.items():
+        conn.execute(
+            "UPDATE buses SET service_category = ? WHERE bus_number = ? AND (service_category IS NULL OR service_category = '' OR service_category = 'Express')",
+            (scat, bus_num),
+        )
+
+    # Add optional demo buses for remaining APSRTC eligible services if not present
+    extra_buses = [
+        ("ST-DEMO-5101", "Pallevelugu", "Pallevelugu", 45, "Active"),
+        ("ST-DEMO-5202", "Ultra Pallevelugu", "Ultra Pallevelugu", 45, "Active"),
+        ("ST-DEMO-5303", "Metro Express", "Metro Express", 48, "Active"),
+    ]
+    for bus_num, btype, scat, cap, status in extra_buses:
+        exists = conn.execute("SELECT id FROM buses WHERE bus_number = ?", (bus_num,)).fetchone()
+        if not exists:
+            conn.execute(
+                "INSERT INTO buses (bus_number, bus_type, service_category, capacity, status) VALUES (?, ?, ?, ?, ?)",
+                (bus_num, btype, scat, cap, status),
+            )
+
+    schemes_count = conn.execute("SELECT COUNT(*) FROM travel_schemes").fetchone()[0]
+    if schemes_count == 0:
+        ts = _now_str(-200)
+        schemes_seed = [
+            (
+                "STREE_SHAKTI",
+                "Stree Shakti Scheme",
+                "Zero-fare travel for AP-domiciled girls, women, and transgender passengers on eligible non-AC APSRTC services after valid identity proof demo verification.",
+                ["Pallevelugu", "Ultra Pallevelugu", "City Ordinary", "Metro Express", "Express"],
+                100.0,
+                0.0,
+                {
+                    "eligible_groups": ["AP-Domiciled Woman", "AP-Domiciled Girl", "AP-Domiciled Transgender"],
+                    "requires_identity_verification": True,
+                    "requires_ap_domicile": True,
+                    "excluded_services": ["Express AC", "Metro Deluxe", "Super Luxury", "Indra AC", "Night Rider"],
+                    "auto_approve_by_gender": False,
+                    "verification_label": "Demo Verification Only (No Official APSRTC API)",
+                },
+            ),
+            (
+                "DIVYANGA_SHAKTI",
+                "Divyanga Shakti Scheme",
+                "Concession & zero-fare travel for eligible persons with disabilities holding a valid APSRTC Digital PwD Bus Pass or approved physical pass with SADAREM ID verification.",
+                ["Pallevelugu", "Ultra Pallevelugu", "City Ordinary", "Metro Express", "Express"],
+                100.0,
+                50.0,
+                {
+                    "eligible_groups": [
+                        "PwD - Visual (Category A)",
+                        "PwD - Locomotor (Category B)",
+                        "PwD - Hearing (Category C)",
+                        "PwD - Intellectual / Multiple (Category D)",
+                    ],
+                    "requires_sadarem_id": True,
+                    "requires_pass_validity": True,
+                    "accepted_passes": ["APSRTC Digital PwD Bus Pass", "Approved Physical PwD Pass"],
+                    "supports_escort": True,
+                    "category_specific_rules": True,
+                    "auto_approve_by_percentage": False,
+                    "verification_label": "Demo Verification Only (No Official APSRTC / SADAREM API)",
+                },
+            ),
+            (
+                "SENIOR_CITIZEN",
+                "Senior Citizen Concession",
+                "25% fare concession for verified passengers aged 60 years and above across eligible APSRTC services (not a free travel scheme unless explicitly configured).",
+                ["Pallevelugu", "Ultra Pallevelugu", "City Ordinary", "Metro Express", "Express", "Metro Deluxe", "Express AC"],
+                25.0,
+                25.0,
+                {
+                    "min_age": 60,
+                    "requires_age_proof_verification": True,
+                    "free_travel_allowed": False,
+                    "auto_approve_by_age": False,
+                    "verification_label": "Demo Verification Only (No Official APSRTC API)",
+                },
+            ),
+        ]
+        for code, name, desc, services, def_pct, other_pct, rules in schemes_seed:
+            conn.execute(
+                """
+                INSERT INTO travel_schemes (
+                    scheme_code, scheme_name, description, eligible_services_json,
+                    default_concession_pct, other_services_concession_pct, eligibility_rules_json,
+                    is_active, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (code, name, desc, json.dumps(services), def_pct, other_pct, json.dumps(rules), ts),
+            )
+
+    benefit_count = conn.execute("SELECT COUNT(*) FROM passenger_scheme_benefits").fetchone()[0]
+    if benefit_count == 0:
+        ts = _now_str(-150)
+        demo_benefits = [
+            (
+                "ST1001",
+                "STREE_SHAKTI",
+                "AP-Domiciled Woman",
+                "AP Domicile Residence Proof (Demo)",
+                "DEMO-SS-1001",
+                None,
+                "2028-12-31",
+                0.0,
+                0,
+                "Demo Verified",
+                "admin",
+                ts,
+                "Demo verified Stree Shakti eligibility for ST1001.",
+            ),
+            (
+                "ST1003",
+                "DIVYANGA_SHAKTI",
+                "PwD - Visual (Category A)",
+                "APSRTC Digital PwD Bus Pass",
+                "APSRTC-PWD-DEMO-3001",
+                "SADAREM-DEMO-3001",
+                "2027-12-31",
+                50.0,
+                1,
+                "Demo Verified",
+                "admin",
+                ts,
+                "Category A PwD pass: 100% on eligible services, 50% on other services, escort permitted.",
+            ),
+            (
+                "ST1002",
+                "DIVYANGA_SHAKTI",
+                "PwD - Locomotor (Category B)",
+                "Approved Physical PwD Pass",
+                "APSRTC-PWD-DEMO-2002",
+                "SADAREM-DEMO-2002",
+                "2027-06-30",
+                25.0,
+                0,
+                "Demo Verified",
+                "admin",
+                ts,
+                "Category B PwD pass: 100% on eligible services, 25% on other services, no escort.",
+            ),
+        ]
+        for (
+            ref_id,
+            scode,
+            cat,
+            proof_type,
+            pass_ref,
+            sadarem_id,
+            valid_until,
+            other_pct,
+            escort,
+            vstatus,
+            vby,
+            vat,
+            notes,
+        ) in demo_benefits:
+            prow = conn.execute(
+                "SELECT id FROM passengers WHERE reference_id = ?", (ref_id,)
+            ).fetchone()
+            if prow:
+                conn.execute(
+                    """
+                    INSERT INTO passenger_scheme_benefits (
+                        passenger_id, reference_id, scheme_code, beneficiary_category,
+                        id_proof_type, pass_reference, sadarem_id, pass_valid_until,
+                        other_service_concession_pct, escort_eligible, verification_status,
+                        verified_by, verified_at, notes, is_demo_verification, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        prow["id"],
+                        ref_id,
+                        scode,
+                        cat,
+                        proof_type,
+                        pass_ref,
+                        sadarem_id,
+                        valid_until,
+                        other_pct,
+                        escort,
+                        vstatus,
+                        vby,
+                        vat,
+                        notes,
+                        ts,
+                        ts,
+                    ),
+                )
+
+
 def init_db(db_path: Optional[str] = None) -> str:
     """Initialize SQLite schema and seed demo records if needed."""
     resolved = get_db_path(db_path)
@@ -579,6 +892,7 @@ def init_db(db_path: Optional[str] = None) -> str:
     try:
         create_tables(conn)
         seed_demo_data(conn)
+        seed_schemes_data(conn)
         conn.commit()
     finally:
         conn.close()

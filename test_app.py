@@ -39,6 +39,9 @@ def test_database_tables_seeded(client_and_db):
         "journeys",
         "journey_passengers",
         "notification_logs",
+        "travel_schemes",
+        "passenger_scheme_benefits",
+        "scheme_audit_logs",
     }
     assert expected.issubset(tables)
 
@@ -282,3 +285,163 @@ def test_role3_emergency_admin_access_and_conductor_isolation(client_and_db):
     assert client.get("/api/conductor/verify/ST1001").status_code == 403
     assert client.post("/api/conductor/issue-ticket", json={"reference_id": "ST1001"}).status_code == 403
     assert client.post("/api/routes/1/fare", json={"base_fare": 99, "per_stop_fare": 10}).status_code == 403
+
+
+def test_conductor_four_passenger_categories_and_admin_concession(client_and_db):
+    client, db_file = client_and_db
+
+    # Separate scheme verification workflow is removed from active navigation & routes
+    home_html = client.get("/").data.decode("utf-8")
+    assert 'href="/schemes"' not in home_html
+    assert client.get("/schemes").status_code == 404
+    assert client.post("/api/schemes/enroll", json={"reference_id": "ST1001"}).status_code == 404
+
+    # Conductor signs in and checks ETM HTML has all 4 categories + complete print ticket fields
+    client.post("/conductor/login", data={"username": "conductor", "password": "Conductor@2026"})
+    etm_html = client.get("/conductor").data.decode("utf-8")
+    assert "etmPassengerCategory" in etm_html
+    assert "General Passenger" in etm_html
+    assert "Sri Shakti" in etm_html
+    assert "Handicapped / Divyangjan" in etm_html
+    assert "Senior Citizen" in etm_html
+    assert "SMARTTRANSIT / APSRTC PROTOTYPE" in etm_html
+    assert "FREE TRAVEL" in etm_html
+
+    # 1. General Passenger -> normal route fare (Vijayawada Central -> Guntur Terminal = 60.0)
+    gen_resp = client.post(
+        "/api/conductor/issue-ticket",
+        json={
+            "reference_id": "ST1001",
+            "bus_id": 1,
+            "route_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Guntur Terminal",
+            "passenger_count": 1,
+            "passenger_category": "GENERAL",
+            "boarding_confirmed": True,
+        },
+    )
+    assert gen_resp.status_code == 201
+    t_gen = gen_resp.get_json()["ticket"]
+    assert t_gen["passenger_category_label"] == "General Passenger"
+    assert t_gen["normal_fare"] == 60.0
+    assert t_gen["concession_amount"] == 0.0
+    assert t_gen["final_payable_amount"] == 60.0
+    assert t_gen["is_free_travel"] is False
+
+    # 2. Sri Shakti -> ₹0 (Free)
+    sri_resp = client.post(
+        "/api/conductor/issue-ticket",
+        json={
+            "reference_id": "ST1001",
+            "bus_id": 3,
+            "route_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Guntur Terminal",
+            "passenger_count": 1,
+            "passenger_category": "STREE_SHAKTI",
+            "boarding_confirmed": True,
+        },
+    )
+    assert sri_resp.status_code == 201
+    t_sri = sri_resp.get_json()["ticket"]
+    assert t_sri["passenger_category_label"] == "Sri Shakti"
+    assert t_sri["normal_fare"] == 60.0
+    assert t_sri["concession_amount"] == 60.0
+    assert t_sri["final_payable_amount"] == 0.0
+    assert t_sri["is_free_travel"] is True
+
+    # 3. Handicapped / Divyangjan -> ₹0 (Free)
+    div_resp = client.post(
+        "/api/conductor/issue-ticket",
+        json={
+            "reference_id": "ST1003",
+            "bus_id": 1,
+            "route_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Mangalagiri",
+            "passenger_count": 2,
+            "passenger_category": "DIVYANGA_SHAKTI",
+            "boarding_confirmed": True,
+        },
+    )
+    assert div_resp.status_code == 201
+    t_div = div_resp.get_json()["ticket"]
+    assert t_div["passenger_category_label"] == "Handicapped / Divyangjan"
+    assert t_div["normal_fare"] == 80.0
+    assert t_div["concession_amount"] == 80.0
+    assert t_div["final_payable_amount"] == 0.0
+    assert t_div["is_free_travel"] is True
+
+    # 4. Senior Citizen -> uses configured Admin concession rate (default 25%, and updates when Admin edits it)
+    sr_calc = client.post(
+        "/api/conductor/calculate-fare",
+        json={
+            "route_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Guntur Terminal",
+            "passenger_count": 1,
+            "passenger_category": "SENIOR_CITIZEN",
+        },
+    ).get_json()
+    assert sr_calc["normal_fare"] == 60.0
+    assert sr_calc["concession_pct"] == 25.0
+    assert sr_calc["concession_amount"] == 15.0
+    assert sr_calc["final_payable_amount"] == 45.0
+
+    # Admin updates Senior Citizen concession rate to 40%
+    client.post("/admin/login", data={"username": "admin", "password": "SmartTransit@2026"})
+    upd_cfg = client.post(
+        "/api/admin/schemes/SENIOR_CITIZEN",
+        json={"default_concession_pct": 40, "is_active": True, "reason": "Updated senior rate"},
+    )
+    assert upd_cfg.status_code == 200
+
+    # Conductor issues Senior Citizen ticket -> reflects updated 40% rate (₹60 - ₹24 = ₹36)
+    client.post("/conductor/login", data={"username": "conductor", "password": "Conductor@2026"})
+    sr_resp = client.post(
+        "/api/conductor/issue-ticket",
+        json={
+            "reference_id": "ST1004",
+            "bus_id": 3,
+            "route_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Guntur Terminal",
+            "passenger_count": 1,
+            "passenger_category": "SENIOR_CITIZEN",
+            "boarding_confirmed": True,
+        },
+    )
+    assert sr_resp.status_code == 201
+    t_sr = sr_resp.get_json()["ticket"]
+    assert t_sr["passenger_category_label"] == "Senior Citizen"
+    assert t_sr["normal_fare"] == 60.0
+    assert t_sr["concession_amount"] == 24.0
+    assert t_sr["final_payable_amount"] == 36.0
+    assert t_sr["is_free_travel"] is False
+
+    # Verify all 4 tickets saved cleanly in SQLite without altering permanent Reference IDs
+    conn = sqlite3.connect(db_file)
+    conn.row_factory = sqlite3.Row
+    passenger_count = conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0]
+    assert passenger_count == 5  # No duplicate passenger records created
+    saved_rows = {
+        r["ticket_id"]: dict(r)
+        for r in conn.execute(
+            "SELECT ticket_id, reference_id, scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, total_fare FROM tickets"
+        ).fetchall()
+    }
+    conn.close()
+
+    assert saved_rows[t_gen["ticket_id"]]["scheme_name"] == "General Passenger"
+    assert saved_rows[t_gen["ticket_id"]]["final_payable_amount"] == 60.0
+
+    assert saved_rows[t_sri["ticket_id"]]["scheme_name"] == "Sri Shakti"
+    assert saved_rows[t_sri["ticket_id"]]["final_payable_amount"] == 0.0
+
+    assert saved_rows[t_div["ticket_id"]]["scheme_name"] == "Handicapped / Divyangjan"
+    assert saved_rows[t_div["ticket_id"]]["final_payable_amount"] == 0.0
+
+    assert saved_rows[t_sr["ticket_id"]]["scheme_name"] == "Senior Citizen"
+    assert saved_rows[t_sr["ticket_id"]]["concession_amount"] == 24.0
+    assert saved_rows[t_sr["ticket_id"]]["final_payable_amount"] == 36.0

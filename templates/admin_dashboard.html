@@ -164,8 +164,111 @@
         </table>
       </div>
     </div>
+
+    <!-- =============================================================== -->
+    <!-- ADMIN CONCESSION RATE SETTINGS & CATEGORY REPORTS               -->
+    <!-- =============================================================== -->
+    <div class="card" id="adminSchemeConfigCard">
+      <div class="card-header">
+        <div>
+          <h2>Passenger Concession Rate Settings</h2>
+          <p class="card-desc">Configure the Senior Citizen concession percentage and travel scheme rules used automatically by Conductor Ticketing.</p>
+        </div>
+        <span class="badge badge-blue">Authorized Admin Settings</span>
+      </div>
+
+      <div id="schemeConfigFeedback" class="alert hidden" role="alert"></div>
+      <div id="schemeConfigContainer" class="journeys-stack">
+        <p class="empty-cell">Loading concession settings...</p>
+      </div>
+    </div>
+
+    <div class="card" id="adminSchemeReportsCard">
+      <div class="card-header">
+        <div>
+          <h2>Category / Scheme-Wise Ticket &amp; Concession Report</h2>
+          <p class="card-desc">Summary of issued tickets, normal fares, concession discounts, and collected passenger fares.</p>
+        </div>
+        <div class="header-controls">
+          <select id="filterReportScheme" style="width:auto;">
+            <option value="ALL">All Categories</option>
+            <option value="GENERAL">General Passenger</option>
+            <option value="STREE_SHAKTI">Sri Shakti</option>
+            <option value="DIVYANGA_SHAKTI">Handicapped / Divyangjan</option>
+            <option value="SENIOR_CITIZEN">Senior Citizen</option>
+            <option value="NONE">Legacy Standard Fare</option>
+          </select>
+          <button type="button" id="refreshSchemeReportsBtn" class="btn btn-secondary btn-sm">Refresh Report</button>
+        </div>
+      </div>
+
+      <div class="table-responsive" style="margin-bottom:16px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Scheme</th>
+              <th>Tickets</th>
+              <th>Passengers</th>
+              <th>Total Normal Fare (&#8377;)</th>
+              <th>Reimbursement / Concession (&#8377;)</th>
+              <th>Payable Collected (&#8377;)</th>
+            </tr>
+          </thead>
+          <tbody id="schemeSummaryBody">
+            <tr><td colspan="6" class="empty-cell">Loading summary...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Ticket ID</th>
+              <th>Ref ID / Passenger</th>
+              <th>Bus / Service</th>
+              <th>Scheme</th>
+              <th>Normal / Concession / Payable</th>
+              <th>Issued At</th>
+            </tr>
+          </thead>
+          <tbody id="schemeTicketsReportBody">
+            <tr><td colspan="6" class="empty-cell">Loading ticket records...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" id="adminSchemeAuditCard">
+      <div class="card-header">
+        <div>
+          <h2>Scheme &amp; Fare Change Audit Log</h2>
+          <p class="card-desc">Immutable audit history of scheme rule updates, concession rate changes, benefit verifications, and route fare updates.</p>
+        </div>
+        <button type="button" id="refreshSchemeAuditBtn" class="btn btn-secondary btn-sm">Refresh Audit Log</button>
+      </div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Old &rarr; New</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody id="schemeAuditLogsBody">
+            <tr><td colspan="6" class="empty-cell">Loading audit log...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 </section>
+<script id="serviceCategoriesSeed" type="application/json">{{ service_categories | tojson }}</script>
 {% endblock %}
 
 {% block scripts %}

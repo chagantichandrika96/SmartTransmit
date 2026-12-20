@@ -17,21 +17,32 @@
   const routeSelect = document.getElementById("etmRouteId");
   const boardingSelect = document.getElementById("etmBoardingPoint");
   const destinationSelect = document.getElementById("etmDestination");
+  const categorySelect = document.getElementById("etmPassengerCategory");
   const paxInput = document.getElementById("etmPassengerCount");
   const paxMinus = document.getElementById("paxMinus");
   const paxPlus = document.getElementById("paxPlus");
   const boardingConfirmedCheck = document.getElementById("etmBoardingConfirmed");
   const clearEtmBtn = document.getElementById("clearEtmBtn");
 
+  const previewNormalFare = document.getElementById("previewNormalFare");
+  const previewCategory = document.getElementById("previewCategory");
+  const previewDiscount = document.getElementById("previewDiscount");
+  const previewPayable = document.getElementById("previewPayable");
+
   const lcdStatus = document.getElementById("etmLcdStatus");
   const lcdTrip = document.getElementById("etmLcdTrip");
   const lcdTotalFare = document.getElementById("lcdTotalFare");
+  const lcdNormalFare = document.getElementById("lcdNormalFare");
+  const lcdConcession = document.getElementById("lcdConcession");
   const lcdUnitFare = document.getElementById("lcdUnitFare");
   const lcdPaxCount = document.getElementById("lcdPaxCount");
+  const lcdSchemeName = document.getElementById("lcdSchemeName");
+  const lcdSchemeStatus = document.getElementById("lcdSchemeStatus");
 
   const printTicketBtn = document.getElementById("printTicketBtn");
   const ticketEmptyState = document.getElementById("ticketEmptyState");
   const printableTicket = document.getElementById("printableTicket");
+  const tktFreeTravelBanner = document.getElementById("tktFreeTravelBanner");
 
   const fareTableFeedback = document.getElementById("fareTableFeedback");
   const boardingTableFeedback = document.getElementById("boardingTableFeedback");
@@ -75,7 +86,13 @@
 
     if (!routeId || !boardingPoint || !destination || boardingPoint === destination) {
       lcdUnitFare.innerHTML = "&#8377;0.00";
+      lcdNormalFare.innerHTML = "&#8377;0.00";
+      lcdConcession.innerHTML = "&#8377;0.00";
       lcdTotalFare.innerHTML = "&#8377;0.00";
+      previewNormalFare.textContent = "₹0.00";
+      previewCategory.textContent = categorySelect.options[categorySelect.selectedIndex]?.text || "General Passenger";
+      previewDiscount.textContent = "₹0.00";
+      previewPayable.textContent = "₹0.00";
       lcdStatus.textContent = boardingPoint === destination ? "SAME STOP" : "SELECT STOPS";
       return;
     }
@@ -88,13 +105,34 @@
           boarding_point: boardingPoint,
           destination: destination,
           passenger_count: paxCount,
+          passenger_category: categorySelect.value,
         }),
       });
+      const normalStr = `₹${Number(calc.normal_fare).toFixed(2)}`;
+      const discStr = calc.concession_amount > 0 ? `-₹${Number(calc.concession_amount).toFixed(2)} (${calc.concession_pct}%)` : "₹0.00";
+      const payStr = `₹${Number(calc.final_payable_amount).toFixed(2)}`;
+
       lcdUnitFare.textContent = `₹${Number(calc.unit_fare).toFixed(2)}`;
-      lcdTotalFare.textContent = `₹${Number(calc.total_fare).toFixed(2)}`;
+      lcdNormalFare.textContent = normalStr;
+      lcdConcession.textContent = discStr;
+      lcdTotalFare.textContent = payStr;
+      lcdSchemeName.textContent = calc.passenger_category_label || "General Passenger";
+      lcdSchemeStatus.textContent = calc.is_free_travel
+        ? "FREE TRAVEL (₹0)"
+        : calc.concession_pct > 0
+        ? `${calc.concession_pct}% Concession`
+        : "Normal Fare";
+
+      previewNormalFare.textContent = normalStr;
+      previewCategory.textContent = calc.passenger_category_label || "General Passenger";
+      previewDiscount.textContent = discStr;
+      previewPayable.textContent = calc.is_free_travel ? "₹0.00 (FREE TRAVEL)" : payStr;
+
       lcdStatus.textContent = verifiedRef ? "VERIFIED & READY" : "READY";
     } catch {
       lcdUnitFare.textContent = "₹0.00";
+      lcdNormalFare.textContent = "₹0.00";
+      lcdConcession.textContent = "₹0.00";
       lcdTotalFare.textContent = "₹0.00";
     }
   }
@@ -119,7 +157,9 @@
         ${escapeHtml(data.full_name)} (${escapeHtml(data.registration_status || "Verified")})
       `;
       verifiedBox.classList.remove("hidden");
+
       lcdStatus.textContent = "VERIFIED";
+      await updateLiveFare();
     } catch (err) {
       if (err.status === 401) {
         window.location.href = "/conductor/login";
@@ -141,8 +181,22 @@
     document.getElementById("tktBoarding").textContent = tkt.boarding_point;
     document.getElementById("tktDestination").textContent = tkt.destination;
     document.getElementById("tktPaxCount").textContent = String(tkt.passenger_count);
+    document.getElementById("tktSchemeName").textContent = tkt.passenger_category_label || tkt.scheme_name || "General Passenger";
+    document.getElementById("tktNormalFare").textContent = `₹${Number(tkt.normal_fare ?? tkt.total_fare).toFixed(2)}`;
+    document.getElementById("tktConcession").textContent =
+      Number(tkt.concession_amount || 0) > 0
+        ? `-₹${Number(tkt.concession_amount).toFixed(2)} (${tkt.concession_pct ?? 0}%)`
+        : "₹0.00";
     document.getElementById("tktBoardingStatus").textContent = tkt.boarding_status;
-    document.getElementById("tktTotalFare").textContent = `₹${Number(tkt.total_fare).toFixed(2)}`;
+
+    const finalAmt = Number(tkt.final_payable_amount ?? tkt.total_fare);
+    if (tkt.is_free_travel) {
+      tktFreeTravelBanner.classList.remove("hidden");
+      document.getElementById("tktTotalFare").textContent = "₹0";
+    } else {
+      tktFreeTravelBanner.classList.add("hidden");
+      document.getElementById("tktTotalFare").textContent = `₹${finalAmt.toFixed(2)}`;
+    }
 
     lcdTrip.textContent = tkt.trip_id;
     ticketEmptyState.classList.add("hidden");
@@ -178,7 +232,15 @@
               <td>${escapeHtml(r.passenger_name)}</td>
               <td>${escapeHtml(r.bus_number)}</td>
               <td>${escapeHtml(r.boarding_point)} &rarr; ${escapeHtml(r.destination)}</td>
-              <td>${escapeHtml(r.passenger_count)} / <strong>&#8377;${Number(r.total_fare).toFixed(2)}</strong></td>
+              <td>
+                <strong>${escapeHtml(r.scheme_name || "Standard Fare")}</strong><br>
+                <small>
+                  Pax ${escapeHtml(r.passenger_count)} &bull;
+                  Normal &#8377;${Number(r.normal_fare > 0 ? r.normal_fare : r.total_fare).toFixed(2)} &bull;
+                  Conc -&#8377;${Number(r.concession_amount || 0).toFixed(2)} &bull;
+                  <strong>Pay &#8377;${Number(r.total_fare).toFixed(2)}</strong>
+                </small>
+              </td>
               <td><span class="status-pill pill-green">Confirmed</span></td>
               <td>${alightPill}</td>
               <td>${actionBtn}</td>
@@ -200,6 +262,7 @@
   routeSelect.addEventListener("change", populateStops);
   boardingSelect.addEventListener("change", updateLiveFare);
   destinationSelect.addEventListener("change", updateLiveFare);
+  categorySelect.addEventListener("change", updateLiveFare);
   paxInput.addEventListener("change", updateLiveFare);
 
   paxMinus.addEventListener("click", () => {
@@ -243,11 +306,16 @@
           boarding_point: boardingSelect.value,
           destination: destinationSelect.value,
           passenger_count: Number(paxInput.value),
+          passenger_category: categorySelect.value,
           boarding_confirmed: boardingConfirmedCheck.checked,
         }),
       });
       renderPrintableTicket(result.ticket);
-      showAlert(etmFeedback, `Ticket ${result.ticket.ticket_id} issued for ${result.ticket.reference_id}!`, "success");
+      showAlert(
+        etmFeedback,
+        `Ticket ${result.ticket.ticket_id} generated (${result.ticket.passenger_category_label}, Payable ₹${Number(result.ticket.final_payable_amount).toFixed(2)})!`,
+        "success"
+      );
       lcdStatus.textContent = "TICKET ISSUED";
       await loadBoardings();
     } catch (err) {
@@ -260,6 +328,9 @@
     verifiedRef = null;
     verifiedBox.classList.add("hidden");
     verifiedBox.innerHTML = "";
+    categorySelect.value = "GENERAL";
+    lcdSchemeName.textContent = "General Passenger";
+    lcdSchemeStatus.textContent = "Normal Fare";
     paxInput.value = "1";
     boardingConfirmedCheck.checked = true;
     hideAlert(etmFeedback);

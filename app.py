@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 from functools import wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -35,10 +35,139 @@ from database import (
 NAME_REGEX = re.compile(r"^[A-Za-z][A-Za-z\s.\-']{1,78}$")
 MOBILE_REGEX = re.compile(r"^[6-9]\d{9}$")
 REF_ID_REGEX = re.compile(r"^ST\d{4,}$")
+VALID_SCHEMES = {"STREE_SHAKTI", "DIVYANGA_SHAKTI", "SENIOR_CITIZEN"}
+VALID_SERVICE_CATEGORIES = [
+    "Pallevelugu",
+    "Ultra Pallevelugu",
+    "City Ordinary",
+    "Metro Express",
+    "Express",
+    "Metro Deluxe",
+    "Express AC",
+    "Super Luxury",
+]
+
+PASSENGER_CATEGORIES = {
+    "GENERAL": "General Passenger",
+    "STREE_SHAKTI": "Sri Shakti",
+    "DIVYANGA_SHAKTI": "Handicapped / Divyangjan",
+    "SENIOR_CITIZEN": "Senior Citizen",
+}
+
+CATEGORY_ALIASES = {
+    "GENERAL": "GENERAL",
+    "GENERAL PASSENGER": "GENERAL",
+    "NONE": "GENERAL",
+    "STANDARD FARE": "GENERAL",
+    "STREE_SHAKTI": "STREE_SHAKTI",
+    "SRI SHAKTI": "STREE_SHAKTI",
+    "STREE SHAKTI": "STREE_SHAKTI",
+    "STREE SHAKTI SCHEME": "STREE_SHAKTI",
+    "DIVYANGA_SHAKTI": "DIVYANGA_SHAKTI",
+    "HANDICAPPED / DIVYANGJAN": "DIVYANGA_SHAKTI",
+    "HANDICAPPED": "DIVYANGA_SHAKTI",
+    "DIVYANGJAN": "DIVYANGA_SHAKTI",
+    "DIVYANGA SHAKTI": "DIVYANGA_SHAKTI",
+    "DIVYANGA SHAKTI SCHEME": "DIVYANGA_SHAKTI",
+    "SENIOR_CITIZEN": "SENIOR_CITIZEN",
+    "SENIOR CITIZEN": "SENIOR_CITIZEN",
+    "SENIOR CITIZEN CONCESSION": "SENIOR_CITIZEN",
+}
 
 
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _log_scheme_audit(
+    conn: Any,
+    actor_username: str,
+    actor_role: str,
+    action_type: str,
+    target_entity: str,
+    old_value: Any,
+    new_value: Any,
+    reason: str = "",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO scheme_audit_logs (
+            actor_username, actor_role, action_type, target_entity,
+            old_value, new_value, reason, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            actor_username,
+            actor_role,
+            action_type,
+            target_entity,
+            json.dumps(old_value) if isinstance(old_value, (dict, list)) else (str(old_value) if old_value is not None else None),
+            json.dumps(new_value) if isinstance(new_value, (dict, list)) else (str(new_value) if new_value is not None else None),
+            (reason or "")[:250],
+            _now_str(),
+        ),
+    )
+
+
+def _normalize_passenger_category(raw_category: Optional[str]) -> Optional[str]:
+    cleaned = (raw_category or "GENERAL").strip().upper()
+    return CATEGORY_ALIASES.get(cleaned)
+
+
+def _calculate_category_fare(
+    conn: Any,
+    category_code: str,
+    unit_fare: float,
+    passenger_count: int = 1,
+) -> Dict[str, Any]:
+    """
+    Calculate ticket fare directly from the conductor-selected passenger category
+    and existing route fare / Admin concession settings.
+    """
+    normal_fare = round(float(unit_fare) * passenger_count, 2)
+    label = PASSENGER_CATEGORIES[category_code]
+
+    if category_code == "GENERAL":
+        return {
+            "passenger_category": "GENERAL",
+            "passenger_category_label": label,
+            "normal_fare": normal_fare,
+            "concession_pct": 0.0,
+            "concession_amount": 0.0,
+            "final_payable_amount": normal_fare,
+            "is_free_travel": False,
+        }
+
+    if category_code in {"STREE_SHAKTI", "DIVYANGA_SHAKTI"}:
+        return {
+            "passenger_category": category_code,
+            "passenger_category_label": label,
+            "normal_fare": normal_fare,
+            "concession_pct": 100.0,
+            "concession_amount": normal_fare,
+            "final_payable_amount": 0.0,
+            "is_free_travel": True,
+        }
+
+    # SENIOR_CITIZEN: read configured rate from travel_schemes (never hardcode/invent a rate)
+    row = conn.execute(
+        "SELECT default_concession_pct, is_active FROM travel_schemes WHERE scheme_code = 'SENIOR_CITIZEN'"
+    ).fetchone()
+    pct = 0.0
+    if row and row["is_active"]:
+        pct = float(row["default_concession_pct"] or 0.0)
+    concession_amt = round(normal_fare * (pct / 100.0), 2) if pct > 0 else 0.0
+    final_payable = round(max(0.0, normal_fare - concession_amt), 2)
+    return {
+        "passenger_category": "SENIOR_CITIZEN",
+        "passenger_category_label": label,
+        "normal_fare": normal_fare,
+        "concession_pct": pct,
+        "concession_amount": concession_amt,
+        "final_payable_amount": final_payable,
+        "is_free_travel": final_payable == 0.0 and pct >= 100.0,
+    }
 
 
 def _mask_name(full_name: str) -> str:
@@ -334,7 +463,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def admin_dashboard():
         conn = db()
         try:
-            buses = [dict(r) for r in conn.execute("SELECT bus_number, bus_type FROM buses ORDER BY bus_number").fetchall()]
+            buses = [dict(r) for r in conn.execute("SELECT bus_number, bus_type, service_category FROM buses ORDER BY bus_number").fetchall()]
             trips = [
                 dict(r)
                 for r in conn.execute(
@@ -353,6 +482,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             "admin_dashboard.html",
             buses=buses,
             trips=trips,
+            service_categories=VALID_SERVICE_CATEGORIES,
             active_page="admin",
         )
 
@@ -541,13 +671,28 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         conn = db()
         try:
-            route = conn.execute("SELECT id, route_name FROM routes WHERE id = ?", (route_id,)).fetchone()
+            route = conn.execute(
+                "SELECT id, route_code, route_name, base_fare, per_stop_fare FROM routes WHERE id = ?",
+                (route_id,),
+            ).fetchone()
             if not route:
                 return jsonify({"error": "Route not found."}), 404
             ts = _now_str()
+            new_base = round(base_fare, 2)
+            new_stop = round(per_stop_fare, 2)
             conn.execute(
                 "UPDATE routes SET base_fare = ?, per_stop_fare = ?, updated_at = ? WHERE id = ?",
-                (round(base_fare, 2), round(per_stop_fare, 2), ts, route_id),
+                (new_base, new_stop, ts, route_id),
+            )
+            _log_scheme_audit(
+                conn,
+                actor_username=session.get("conductor_username", "conductor"),
+                actor_role=session.get("user_role", "conductor"),
+                action_type="ROUTE_FARE_UPDATE",
+                target_entity=f"{route['route_code']} ({route['route_name']})",
+                old_value={"base_fare": route["base_fare"], "per_stop_fare": route["per_stop_fare"]},
+                new_value={"base_fare": new_base, "per_stop_fare": new_stop},
+                reason="Updated demo route fare from ETM console",
             )
             conn.commit()
         finally:
@@ -578,27 +723,37 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         boarding = (payload.get("boarding_point") or "").strip()
         destination = (payload.get("destination") or "").strip()
+        category_code = _normalize_passenger_category(payload.get("passenger_category"))
+        if not category_code:
+            return jsonify({"error": "Invalid passenger category / concession type."}), 400
 
         conn = db()
         try:
             route = conn.execute("SELECT * FROM routes WHERE id = ?", (route_id,)).fetchone()
+            if not route:
+                return jsonify({"error": "Selected route was not found."}), 404
+
+            stops = json.loads(route["stops_json"])
+            unit_fare, err = _compute_fare(stops, route["base_fare"], route["per_stop_fare"], boarding, destination)
+            if err:
+                return jsonify({"error": err}), 400
+
+            fare_info = _calculate_category_fare(conn, category_code, unit_fare, passenger_count)
         finally:
             conn.close()
 
-        if not route:
-            return jsonify({"error": "Selected route was not found."}), 404
-
-        stops = json.loads(route["stops_json"])
-        unit_fare, err = _compute_fare(stops, route["base_fare"], route["per_stop_fare"], boarding, destination)
-        if err:
-            return jsonify({"error": err}), 400
-
-        total_fare = round(unit_fare * passenger_count, 2)
         return jsonify(
             {
                 "unit_fare": unit_fare,
                 "passenger_count": passenger_count,
-                "total_fare": total_fare,
+                "passenger_category": fare_info["passenger_category"],
+                "passenger_category_label": fare_info["passenger_category_label"],
+                "normal_fare": fare_info["normal_fare"],
+                "concession_pct": fare_info["concession_pct"],
+                "concession_amount": fare_info["concession_amount"],
+                "final_payable_amount": fare_info["final_payable_amount"],
+                "total_fare": fare_info["final_payable_amount"],
+                "is_free_travel": fare_info["is_free_travel"],
                 "hops": abs(stops.index(destination) - stops.index(boarding)),
             }
         )
@@ -624,6 +779,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         boarding = (payload.get("boarding_point") or "").strip()
         destination = (payload.get("destination") or "").strip()
         boarding_confirmed = bool(payload.get("boarding_confirmed", True))
+        category_code = _normalize_passenger_category(payload.get("passenger_category"))
+        if not category_code:
+            return jsonify({"error": "Invalid passenger category / concession type."}), 400
         if not boarding_confirmed:
             return jsonify({"error": "Boarding confirmation must be checked to issue a ticket."}), 400
 
@@ -649,7 +807,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             if err:
                 return jsonify({"error": err}), 400
 
-            total_fare = round(unit_fare * passenger_count, 2)
+            fare_info = _calculate_category_fare(conn, category_code, unit_fare, passenger_count)
+            scheme_code = fare_info["passenger_category"]
+            scheme_name = fare_info["passenger_category_label"]
+            normal_fare = fare_info["normal_fare"]
+            concession_amount = fare_info["concession_amount"]
+            final_payable = fare_info["final_payable_amount"]
+            total_fare = final_payable
             ts = _now_str()
 
             # Find existing active journey for this bus and route, or start a new one
@@ -682,9 +846,11 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 """
                 INSERT INTO tickets (
                     ticket_id, journey_id, passenger_id, reference_id, bus_number,
-                    route_name, boarding_point, destination, passenger_count, unit_fare, total_fare, issued_at
+                    route_name, boarding_point, destination, passenger_count, unit_fare, total_fare,
+                    scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, escort_applied,
+                    issued_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     ticket_id,
@@ -698,6 +864,11 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     passenger_count,
                     unit_fare,
                     total_fare,
+                    scheme_code,
+                    scheme_name,
+                    normal_fare,
+                    concession_amount,
+                    final_payable,
                     ts,
                 ),
             )
@@ -707,9 +878,10 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 """
                 INSERT INTO journey_passengers (
                     journey_id, ticket_id, passenger_id, boarding_point, destination,
-                    passenger_count, boarding_confirmed, boarding_time, alighting_status
+                    passenger_count, boarding_confirmed, boarding_time, alighting_status,
+                    scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, escort_applied
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'Onboard')
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'Onboard', ?, ?, ?, ?, ?, 0)
                 """,
                 (
                     journey_id,
@@ -719,6 +891,11 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     destination,
                     passenger_count,
                     ts,
+                    scheme_code,
+                    scheme_name,
+                    normal_fare,
+                    concession_amount,
+                    final_payable,
                 ),
             )
             jp_id = jp_cur.lastrowid
@@ -742,7 +919,16 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                         "destination": destination,
                         "passenger_count": passenger_count,
                         "unit_fare": unit_fare,
+                        "passenger_category": scheme_code,
+                        "passenger_category_label": scheme_name,
+                        "scheme_code": scheme_code,
+                        "scheme_name": scheme_name,
+                        "normal_fare": normal_fare,
+                        "concession_pct": fare_info["concession_pct"],
+                        "concession_amount": concession_amount,
+                        "final_payable_amount": final_payable,
                         "total_fare": total_fare,
+                        "is_free_travel": fare_info["is_free_travel"],
                         "issued_at": ts,
                         "boarding_status": "Boarded",
                         "alighting_status": "Onboard",
@@ -773,6 +959,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     jp.destination,
                     jp.passenger_count,
                     t.total_fare,
+                    t.scheme_code,
+                    t.scheme_name,
+                    t.normal_fare,
+                    t.concession_amount,
+                    t.final_payable_amount,
+                    t.escort_applied,
                     jp.boarding_confirmed,
                     jp.boarding_time,
                     jp.alighting_status,
@@ -902,6 +1094,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                         jp.alighting_time,
                         t.ticket_id,
                         t.total_fare,
+                        t.scheme_code,
+                        t.scheme_name,
+                        t.normal_fare,
+                        t.concession_amount,
+                        t.final_payable_amount,
+                        t.escort_applied,
                         p.id AS passenger_id,
                         p.reference_id,
                         p.full_name,
@@ -1111,6 +1309,184 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "updated_at": ts,
             }
         )
+
+    # ------------------------------------------------------------------
+    # Admin Concession Configuration & Reporting APIs (@admin_required)
+    # ------------------------------------------------------------------
+
+    @app.route("/api/admin/schemes", methods=["GET"])
+    @admin_required
+    def api_admin_get_schemes():
+        conn = db()
+        try:
+            rows = conn.execute("SELECT * FROM travel_schemes ORDER BY id ASC").fetchall()
+            schemes = []
+            for r in rows:
+                item = dict(r)
+                item["eligible_services"] = json.loads(item.pop("eligible_services_json"))
+                item["rules"] = json.loads(item.pop("eligibility_rules_json"))
+                schemes.append(item)
+        finally:
+            conn.close()
+        return jsonify({"schemes": schemes, "service_categories": VALID_SERVICE_CATEGORIES})
+
+    @app.route("/api/admin/schemes/<scheme_code>", methods=["POST"])
+    @admin_required
+    def api_admin_update_scheme(scheme_code: str):
+        code = scheme_code.strip().upper()
+        if code not in VALID_SCHEMES:
+            return jsonify({"error": "Unknown travel scheme code."}), 400
+
+        payload = request.get_json(silent=True) or {}
+        try:
+            default_pct = float(payload.get("default_concession_pct"))
+            other_pct = float(payload.get("other_services_concession_pct", 0))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Concession percentages must be valid numbers."}), 400
+
+        if not (0 <= default_pct <= 100 and 0 <= other_pct <= 100):
+            return jsonify({"error": "Concession percentages must be between 0 and 100."}), 400
+
+        eligible_services = payload.get("eligible_services")
+        if eligible_services is not None:
+            if not isinstance(eligible_services, list) or not all(s in VALID_SERVICE_CATEGORIES for s in eligible_services):
+                return jsonify({"error": "Select valid APSRTC service categories."}), 400
+
+        is_active = 1 if payload.get("is_active", True) else 0
+        reason = (payload.get("reason") or "Admin concession rule update").strip()[:200]
+
+        conn = db()
+        try:
+            existing = conn.execute(
+                "SELECT * FROM travel_schemes WHERE scheme_code = ?", (code,)
+            ).fetchone()
+            if not existing:
+                return jsonify({"error": "Scheme not found."}), 404
+
+            final_services = eligible_services if eligible_services is not None else json.loads(existing["eligible_services_json"])
+            rules = json.loads(existing["eligibility_rules_json"])
+
+            old_snapshot = {
+                "eligible_services": json.loads(existing["eligible_services_json"]),
+                "default_concession_pct": existing["default_concession_pct"],
+                "other_services_concession_pct": existing["other_services_concession_pct"],
+                "is_active": existing["is_active"],
+            }
+            new_snapshot = {
+                "eligible_services": final_services,
+                "default_concession_pct": round(default_pct, 2),
+                "other_services_concession_pct": round(other_pct, 2),
+                "is_active": is_active,
+            }
+
+            ts = _now_str()
+            conn.execute(
+                """
+                UPDATE travel_schemes
+                SET eligible_services_json = ?, default_concession_pct = ?,
+                    other_services_concession_pct = ?, eligibility_rules_json = ?,
+                    is_active = ?, updated_at = ?
+                WHERE scheme_code = ?
+                """,
+                (
+                    json.dumps(final_services),
+                    round(default_pct, 2),
+                    round(other_pct, 2),
+                    json.dumps(rules),
+                    is_active,
+                    ts,
+                    code,
+                ),
+            )
+            _log_scheme_audit(
+                conn,
+                actor_username=session.get("admin_username", "admin"),
+                actor_role="admin",
+                action_type="SCHEME_CONFIG_UPDATE",
+                target_entity=f"{code} ({existing['scheme_name']})",
+                old_value=old_snapshot,
+                new_value=new_snapshot,
+                reason=reason,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return jsonify({"message": f"Updated {existing['scheme_name']} concession settings and logged audit entry."})
+
+    @app.route("/api/admin/scheme-reports", methods=["GET"])
+    @admin_required
+    def api_admin_scheme_reports():
+        scheme_filter = (request.args.get("scheme_code") or "").strip().upper()
+        conn = db()
+        try:
+            summary_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT
+                        t.scheme_code,
+                        t.scheme_name,
+                        COUNT(*) AS ticket_count,
+                        COALESCE(SUM(t.passenger_count), 0) AS passenger_count,
+                        ROUND(COALESCE(SUM(CASE WHEN t.normal_fare > 0 THEN t.normal_fare ELSE t.total_fare END), 0), 2) AS total_normal_fare,
+                        ROUND(COALESCE(SUM(t.concession_amount), 0), 2) AS total_reimbursement_claim,
+                        ROUND(COALESCE(SUM(t.total_fare), 0), 2) AS total_payable_collected
+                    FROM tickets t
+                    GROUP BY t.scheme_code, t.scheme_name
+                    ORDER BY total_reimbursement_claim DESC, ticket_count DESC
+                    """
+                ).fetchall()
+            ]
+
+            t_query = """
+                SELECT
+                    t.ticket_id,
+                    t.reference_id,
+                    p.full_name,
+                    t.bus_number,
+                    b.service_category,
+                    t.route_name,
+                    t.boarding_point,
+                    t.destination,
+                    t.passenger_count,
+                    t.scheme_code,
+                    t.scheme_name,
+                    CASE WHEN t.normal_fare > 0 THEN t.normal_fare ELSE t.total_fare END AS normal_fare,
+                    t.concession_amount,
+                    t.total_fare AS final_payable_amount,
+                    t.escort_applied,
+                    t.issued_at
+                FROM tickets t
+                JOIN passengers p ON t.passenger_id = p.id
+                LEFT JOIN buses b ON t.bus_number = b.bus_number
+                WHERE 1=1
+            """
+            params: List[Any] = []
+            if scheme_filter and scheme_filter != "ALL":
+                t_query += " AND t.scheme_code = ?"
+                params.append(scheme_filter)
+            t_query += " ORDER BY t.id DESC LIMIT 40"
+            ticket_rows = [dict(r) for r in conn.execute(t_query, params).fetchall()]
+        finally:
+            conn.close()
+
+        return jsonify({"summary": summary_rows, "tickets": ticket_rows})
+
+    @app.route("/api/admin/scheme-audit-logs", methods=["GET"])
+    @admin_required
+    def api_admin_scheme_audit_logs():
+        conn = db()
+        try:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM scheme_audit_logs ORDER BY id DESC LIMIT 50"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        return jsonify({"logs": rows})
 
     return app
 

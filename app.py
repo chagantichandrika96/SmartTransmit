@@ -39,6 +39,14 @@ from database import (
     log_system_audit,
     restore_database_backup,
 )
+from firestore_store import (
+    get_firestore_status,
+    init_firestore,
+    save_journey_to_firestore,
+    save_passenger_to_firestore,
+    save_ticket_to_firestore,
+    update_alighting_in_firestore,
+)
 
 NAME_REGEX = re.compile(r"^[A-Za-z][A-Za-z\s.\-']{1,78}$")
 MOBILE_REGEX = re.compile(r"^[6-9]\d{9}$")
@@ -290,6 +298,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
     init_db(db_path)
+    init_firestore()
 
     def db() -> Any:
         return get_connection(app.config["DATABASE_PATH"])
@@ -621,6 +630,30 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 ),
             )
             conn.commit()
+            try:
+                save_passenger_to_firestore(
+                    reference_id=ref_id,
+                    full_name=cleaned["full_name"],
+                    age=cleaned["age"],
+                    mobile_number=cleaned["mobile_number"],
+                    emergency_contacts=[
+                        {
+                            "priority": 1,
+                            "contact_name": cleaned["ec1_name"],
+                            "contact_mobile": cleaned["ec1_mobile"],
+                            "relationship": cleaned["ec1_relationship"],
+                        },
+                        {
+                            "priority": 2,
+                            "contact_name": cleaned["ec2_name"],
+                            "contact_mobile": cleaned["ec2_mobile"],
+                            "relationship": cleaned["ec2_relationship"],
+                        },
+                    ],
+                    created_at=ts,
+                )
+            except Exception as fs_exc:
+                app.logger.warning("Firestore passenger sync failed for %s: %s", ref_id, fs_exc)
         finally:
             conn.close()
 
@@ -1036,6 +1069,41 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     (client_op_id, json.dumps(payload), ticket_id, ts, ts),
                 )
             conn.commit()
+            try:
+                save_journey_to_firestore(
+                    {
+                        "trip_id": trip_id,
+                        "bus_number": bus["bus_number"],
+                        "route_code": route["route_code"],
+                        "route_name": route["route_name"],
+                        "status": "Active",
+                        "started_at": ts,
+                    }
+                )
+                save_ticket_to_firestore(
+                    {
+                        "ticket_id": ticket_id,
+                        "trip_id": trip_id,
+                        "reference_id": passenger["reference_id"],
+                        "passenger_name": passenger["full_name"],
+                        "bus_number": bus["bus_number"],
+                        "route_name": route["route_name"],
+                        "boarding_point": boarding,
+                        "destination": destination,
+                        "passenger_count": passenger_count,
+                        "unit_fare": unit_fare,
+                        "passenger_category": scheme_code,
+                        "passenger_category_label": scheme_name,
+                        "normal_fare": normal_fare,
+                        "concession_amount": concession_amount,
+                        "final_payable_amount": final_payable,
+                        "total_fare": total_fare,
+                        "alighting_status": "Onboard",
+                        "issued_at": ts,
+                    }
+                )
+            except Exception as fs_exc:
+                app.logger.warning("Firestore ticket/journey sync failed for %s: %s", ticket_id, fs_exc)
         finally:
             conn.close()
 
@@ -1144,6 +1212,15 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 (target_status, alighting_time, jp_id),
             )
             conn.commit()
+            try:
+                t_row = conn.execute(
+                    "SELECT t.ticket_id FROM journey_passengers jp JOIN tickets t ON jp.ticket_id = t.id WHERE jp.id = ?",
+                    (jp_id,),
+                ).fetchone()
+                if t_row:
+                    update_alighting_in_firestore(t_row["ticket_id"], target_status, alighting_time)
+            except Exception as fs_exc:
+                app.logger.warning("Firestore alighting sync failed for %s: %s", jp_id, fs_exc)
         finally:
             conn.close()
 
@@ -1965,6 +2042,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             {
                 "kpis": kpis,
                 "db_status": db_health,
+                "firestore_status": get_firestore_status(),
                 "latest_backup": latest_backup,
                 "retention_settings": settings,
                 "recent_incidents": recent_incidents,

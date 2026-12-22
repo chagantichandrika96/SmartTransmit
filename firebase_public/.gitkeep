@@ -1,0 +1,2 @@
+# Placeholder directory for Firebase Hosting rewrites to Cloud Run (smarttransit-web).
+# Keep no index.html here so all routes including "/" proxy to the Flask/Gunicorn backend.

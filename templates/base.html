@@ -74,5 +74,32 @@
 
   <script src="{{ url_for('static', filename='js/main.js') }}"></script>
   {% block scripts %}{% endblock %}
+
+  <!-- Firebase Web SDK (Analytics for smarttransit-dc135; fails gracefully offline) -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+    import { getAnalytics, isSupported } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-analytics.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyBsWZo68UNnCZHBDBhb0xGEZpLJw9EWbDc",
+      authDomain: "smarttransit-dc135.firebaseapp.com",
+      projectId: "smarttransit-dc135",
+      storageBucket: "smarttransit-dc135.firebasestorage.app",
+      messagingSenderId: "961120023190",
+      appId: "1:961120023190:web:84758eb905cb800eeb08b7",
+      measurementId: "G-0ZDK1439BP"
+    };
+
+    try {
+      const firebaseApp = initializeApp(firebaseConfig);
+      isSupported().then((supported) => {
+        if (supported) {
+          getAnalytics(firebaseApp);
+        }
+      }).catch(() => {});
+    } catch (_) {
+      // Ignore offline/blocked analytics script errors
+    }
+  </script>
 </body>
 </html>

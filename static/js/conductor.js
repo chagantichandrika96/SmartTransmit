@@ -49,8 +49,45 @@
   const boardingsTableBody = document.getElementById("boardingsTableBody");
   const filterByBusCheck = document.getElementById("filterBySelectedBus");
   const refreshBoardingsBtn = document.getElementById("refreshBoardingsBtn");
+  const conductorJourneysBody = document.getElementById("conductorJourneysBody");
+  const conductorJourneysFeedback = document.getElementById("conductorJourneysFeedback");
+  const refreshConductorJourneysBtn = document.getElementById("refreshConductorJourneysBtn");
+  const syncStatusText = document.getElementById("syncStatusText");
+  const syncNowBtn = document.getElementById("syncNowBtn");
 
   let verifiedRef = null;
+
+  function refreshSyncBanner() {
+    if (!syncStatusText) return;
+    const pending = window.SmartTransit.getPendingSyncItems();
+    const online = navigator.onLine;
+    if (!online || pending.length > 0) {
+      syncStatusText.className = "status-pill pill-amber";
+      syncStatusText.textContent = `${online ? "Online" : "Offline"} • ${pending.length} Pending Sync`;
+      syncNowBtn?.classList.toggle("hidden", pending.length === 0);
+    } else {
+      syncStatusText.className = "status-pill pill-green";
+      syncStatusText.textContent = "Online • 0 Pending Sync";
+      syncNowBtn?.classList.add("hidden");
+    }
+  }
+
+  async function trySyncPending() {
+    refreshSyncBanner();
+    const pending = window.SmartTransit.getPendingSyncItems();
+    if (pending.length === 0 || !navigator.onLine) return;
+    try {
+      const res = await window.SmartTransit.flushPendingSync();
+      if (res.synced > 0) {
+        showAlert(etmFeedback, `Synchronized ${res.synced} locally queued record(s) without duplicates.`, "success");
+        await Promise.all([loadBoardings(), loadConductorJourneys()]);
+      }
+    } catch {
+      // Keep local queue untouched until sync succeeds
+    } finally {
+      refreshSyncBanner();
+    }
+  }
 
   function getSelectedRoute() {
     const rid = Number(routeSelect.value);
@@ -296,19 +333,21 @@
       return showAlert(etmFeedback, "Please check 'Confirm Boarding' before issuing the ticket.");
     }
 
+    const ticketPayload = {
+      reference_id: refId,
+      bus_id: Number(busSelect.value),
+      route_id: Number(routeSelect.value),
+      boarding_point: boardingSelect.value,
+      destination: destinationSelect.value,
+      passenger_count: Number(paxInput.value),
+      passenger_category: categorySelect.value,
+      boarding_confirmed: boardingConfirmedCheck.checked,
+    };
+
     try {
       const result = await fetchJson("/api/conductor/issue-ticket", {
         method: "POST",
-        body: JSON.stringify({
-          reference_id: refId,
-          bus_id: Number(busSelect.value),
-          route_id: Number(routeSelect.value),
-          boarding_point: boardingSelect.value,
-          destination: destinationSelect.value,
-          passenger_count: Number(paxInput.value),
-          passenger_category: categorySelect.value,
-          boarding_confirmed: boardingConfirmedCheck.checked,
-        }),
+        body: JSON.stringify(ticketPayload),
       });
       renderPrintableTicket(result.ticket);
       showAlert(
@@ -317,8 +356,17 @@
         "success"
       );
       lcdStatus.textContent = "TICKET ISSUED";
-      await loadBoardings();
+      await Promise.all([loadBoardings(), loadConductorJourneys()]);
     } catch (err) {
+      if (err instanceof TypeError || !navigator.onLine) {
+        const opId = window.SmartTransit.queuePendingSync("issue_ticket", ticketPayload);
+        refreshSyncBanner();
+        showAlert(
+          etmFeedback,
+          `Connection unavailable. Ticket queued locally (${opId}) and preserved for safe synchronization when connectivity returns.`
+        );
+        return;
+      }
       showAlert(etmFeedback, err.message);
     }
   });
@@ -386,11 +434,86 @@
       showAlert(boardingTableFeedback, res.message, "success");
       await loadBoardings();
     } catch (err) {
+      if (err instanceof TypeError || !navigator.onLine) {
+        const opId = window.SmartTransit.queuePendingSync("update_alighting", {
+          journey_passenger_id: Number(jpId),
+          alighting_status: nextStatus,
+        });
+        refreshSyncBanner();
+        showAlert(boardingTableFeedback, `Offline: Alighting update queued locally (${opId}) for sync.`);
+        return;
+      }
       showAlert(boardingTableFeedback, err.message);
     }
   });
 
+  async function loadConductorJourneys() {
+    if (!conductorJourneysBody) return;
+    try {
+      const data = await fetchJson("/api/conductor/journeys?status=ALL");
+      const rows = data.journeys || [];
+      if (rows.length === 0) {
+        conductorJourneysBody.innerHTML = `<tr><td colspan="8" class="empty-cell">No active or recent journeys found.</td></tr>`;
+        return;
+      }
+      conductorJourneysBody.innerHTML = rows
+        .map((j) => {
+          const isCompleted = j.status === "Completed";
+          const statusPill = isCompleted
+            ? `<span class="status-pill pill-blue">Completed</span>`
+            : `<span class="status-pill pill-green">Active</span>`;
+          const actionBtn = isCompleted
+            ? `<small>Completed at ${escapeHtml(j.completed_at || "")}</small>`
+            : `<button type="button" class="btn btn-primary btn-sm complete-journey-btn" data-journey-id="${j.journey_id}" data-trip-id="${escapeHtml(j.trip_id)}">Complete Journey</button>`;
+          return `
+            <tr>
+              <td><code>${escapeHtml(j.trip_id)}</code></td>
+              <td><strong>${escapeHtml(j.bus_number)}</strong><br><small>${escapeHtml(j.service_category || "")}</small></td>
+              <td>${escapeHtml(j.route_name)}</td>
+              <td>${escapeHtml(j.driver_name || "Assigned")}</td>
+              <td><small>${escapeHtml(j.started_at)}</small></td>
+              <td>${escapeHtml(j.ticket_count)} tickets / ${escapeHtml(j.onboard_count)} onboard</td>
+              <td>${statusPill}</td>
+              <td>${actionBtn}</td>
+            </tr>
+          `;
+        })
+        .join("");
+    } catch (err) {
+      conductorJourneysBody.innerHTML = `<tr><td colspan="8" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+
+  conductorJourneysBody?.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".complete-journey-btn");
+    if (!btn) return;
+    hideAlert(conductorJourneysFeedback);
+
+    const journeyId = btn.getAttribute("data-journey-id");
+    const tripId = btn.getAttribute("data-trip-id");
+    if (!window.confirm(`Confirm Complete Journey for ${tripId}?\n\nOnce completed, no new tickets can be added to ${tripId}, while all passenger manifests and tickets remain preserved.`)) {
+      return;
+    }
+    try {
+      const res = await fetchJson(`/api/journeys/${journeyId}/complete`, {
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      });
+      showAlert(conductorJourneysFeedback, res.message, "success");
+      await loadConductorJourneys();
+    } catch (err) {
+      showAlert(conductorJourneysFeedback, err.message);
+    }
+  });
+
+  refreshConductorJourneysBtn?.addEventListener("click", loadConductorJourneys);
+  syncNowBtn?.addEventListener("click", trySyncPending);
+  window.addEventListener("online", trySyncPending);
+  window.addEventListener("offline", refreshSyncBanner);
+
   // Initial load
+  refreshSyncBanner();
   populateStops();
   loadBoardings();
+  loadConductorJourneys();
 })();

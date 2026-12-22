@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: smarttransit
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: SMARTTRANSIT_SECRET_KEY
+        generateValue: true
+      - key: SMARTTRANSIT_DB
+        value: /var/data/smarttransit.db
+      - key: SMARTTRANSIT_BACKUP_DIR
+        value: /var/data/backups
+    # Note: Attach a Render Persistent Disk mounted at /var/data for durable SQLite & backups.

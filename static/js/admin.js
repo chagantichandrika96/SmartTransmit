@@ -8,6 +8,8 @@
   const searchBusInput = document.getElementById("searchBusNumber");
   const searchTripInput = document.getElementById("searchTripId");
   const searchRefInput = document.getElementById("adminSearchRefId");
+  const searchDateInput = document.getElementById("searchJourneyDate");
+  const searchStatusSelect = document.getElementById("searchJourneyStatus");
   const clearSearchBtn = document.getElementById("clearAdminSearchBtn");
   const searchFeedback = document.getElementById("adminSearchFeedback");
   const journeysContainer = document.getElementById("journeysResultsContainer");
@@ -93,6 +95,16 @@
           })
           .join("");
 
+        const statusClass =
+          j.journey_status === "Active"
+            ? "pill-green"
+            : j.journey_status === "Completed"
+            ? "pill-blue"
+            : "pill-amber";
+        const holdBadge = j.has_active_hold
+          ? `<span class="status-pill pill-red">Incident / Legal Hold</span>`
+          : "";
+
         return `
           <div class="card journey-card">
             <div class="journey-meta-bar">
@@ -101,8 +113,12 @@
                 <div class="journey-submeta">
                   <span>Route: <strong>${escapeHtml(j.route_name)}</strong></span>
                   <span>Started: ${escapeHtml(j.started_at)}</span>
+                  ${j.completed_at ? `<span>Completed: ${escapeHtml(j.completed_at)}</span>` : ""}
+                  ${j.archived_at ? `<span>Archived: ${escapeHtml(j.archived_at)}</span>` : ""}
+                  <span>Driver: <strong>${escapeHtml(j.driver_name || "Unassigned")}</strong> (${escapeHtml(j.driver_mobile || "--")})</span>
+                  <span>Conductor: <strong>${escapeHtml(j.conductor_name || "Assigned")}</strong> (${escapeHtml(j.conductor_mobile || "--")})</span>
                   <span>Onboard Pax: <strong>${escapeHtml(j.onboard_count)}</strong> / Total Ticketed: ${escapeHtml(j.total_ticketed_count)}</span>
-                  <span>Status: <span class="status-pill ${j.journey_status === "Active" ? "pill-green" : "pill-blue"}">${escapeHtml(j.journey_status)}</span></span>
+                  <span>Status: <span class="status-pill ${statusClass}">${escapeHtml(j.journey_status)}</span> ${holdBadge}</span>
                 </div>
               </div>
               <button
@@ -145,6 +161,10 @@
     if (searchBusInput.value.trim()) params.set("bus_number", searchBusInput.value.trim());
     if (searchTripInput.value.trim()) params.set("trip_id", searchTripInput.value.trim());
     if (searchRefInput.value.trim()) params.set("reference_id", searchRefInput.value.trim());
+    if (searchDateInput?.value.trim()) params.set("journey_date", searchDateInput.value.trim());
+    if (searchStatusSelect?.value && searchStatusSelect.value !== "ALL") {
+      params.set("status", searchStatusSelect.value);
+    }
 
     try {
       const data = await fetchJson(`/api/admin/search?${params.toString()}`);
@@ -216,6 +236,8 @@
     searchBusInput.value = "";
     searchTripInput.value = "";
     searchRefInput.value = "";
+    if (searchDateInput) searchDateInput.value = "";
+    if (searchStatusSelect) searchStatusSelect.value = "ALL";
     hideAlert(searchFeedback);
     runAdminSearch();
   });
@@ -447,10 +469,504 @@
   refreshSchemeReportsBtn?.addEventListener("click", loadSchemeReports);
   refreshSchemeAuditBtn?.addEventListener("click", loadSchemeAuditLogs);
 
+  // =========================================================================
+  // Dashboard KPIs, Centralized DB Status, Journey Lifecycle, Retention,
+  // Emergency Backup/Recovery, Incidents & System Audit Log
+  // =========================================================================
+  const kpiPassengers = document.getElementById("kpiPassengers");
+  const kpiActiveJourneys = document.getElementById("kpiActiveJourneys");
+  const kpiCompletedJourneys = document.getElementById("kpiCompletedJourneys");
+  const kpiArchivedJourneys = document.getElementById("kpiArchivedJourneys");
+  const kpiDbStatus = document.getElementById("kpiDbStatus");
+  const kpiDbDetail = document.getElementById("kpiDbDetail");
+  const kpiSyncStatus = document.getElementById("kpiSyncStatus");
+  const kpiLatestBackup = document.getElementById("kpiLatestBackup");
+  const kpiBackupDetail = document.getElementById("kpiBackupDetail");
+
+  const journeyLifecycleFeedback = document.getElementById("journeyLifecycleFeedback");
+  const activeJourneysBody = document.getElementById("activeJourneysBody");
+  const completedJourneysBody = document.getElementById("completedJourneysBody");
+  const archivedJourneysBody = document.getElementById("archivedJourneysBody");
+  const refreshAllJourneysBtn = document.getElementById("refreshAllJourneysBtn");
+
+  const retentionSettingsForm = document.getElementById("retentionSettingsForm");
+  const completedRetentionInput = document.getElementById("completedRetentionDays");
+  const archivedRetentionInput = document.getElementById("archivedRetentionDays");
+  const autoBackupIntervalInput = document.getElementById("autoBackupIntervalMin");
+  const autoBackupEnabledCheck = document.getElementById("autoBackupEnabled");
+
+  const backupFeedback = document.getElementById("backupFeedback");
+  const backupSummaryBox = document.getElementById("backupSummaryBox");
+  const backupsTableBody = document.getElementById("backupsTableBody");
+  const createManualBackupBtn = document.getElementById("createManualBackupBtn");
+  const runScheduledBackupBtn = document.getElementById("runScheduledBackupBtn");
+  const refreshBackupsBtn = document.getElementById("refreshBackupsBtn");
+
+  const incidentsFeedback = document.getElementById("incidentsFeedback");
+  const createIncidentForm = document.getElementById("createIncidentForm");
+  const incidentsTableBody = document.getElementById("incidentsTableBody");
+  const refreshIncidentsBtn = document.getElementById("refreshIncidentsBtn");
+
+  const systemAuditLogsBody = document.getElementById("systemAuditLogsBody");
+  const refreshSystemAuditBtn = document.getElementById("refreshSystemAuditBtn");
+
+  async function loadDashboardOverview() {
+    if (!kpiPassengers) return;
+    try {
+      const data = await fetchJson("/api/admin/dashboard-overview");
+      const k = data.kpis || {};
+      kpiPassengers.textContent = String(k.total_passengers ?? 0);
+      kpiActiveJourneys.textContent = String(k.active_journeys ?? 0);
+      kpiCompletedJourneys.textContent = String(k.completed_journeys ?? 0);
+      kpiArchivedJourneys.textContent = String(k.archived_journeys ?? 0);
+
+      const db = data.db_status || {};
+      kpiDbStatus.textContent = db.status || "Unknown";
+      kpiDbStatus.style.color = db.healthy ? "var(--success-text)" : "var(--error-text)";
+      kpiDbDetail.textContent = db.healthy
+        ? `${db.journal_mode || "WAL"} • FK ON (${db.latency_ms ?? 0}ms)`
+        : (db.error || "Check DB connection");
+
+      const localPending = window.SmartTransit.getPendingSyncItems().length;
+      const serverPending = Number(db.pending_sync_count || 0);
+      const totalPending = localPending + serverPending;
+      kpiSyncStatus.textContent = totalPending > 0 ? `${totalPending} Pending` : "Synced (0 Pending)";
+      kpiSyncStatus.style.color = totalPending > 0 ? "var(--warn-text)" : "var(--success-text)";
+
+      const bkp = data.latest_backup;
+      if (bkp) {
+        kpiLatestBackup.textContent = bkp.created_at;
+        kpiBackupDetail.textContent = `${bkp.backup_type} • ${bkp.file_available ? "Available" : "Missing"}`;
+      } else {
+        kpiLatestBackup.textContent = "None Created";
+        kpiBackupDetail.textContent = "Click Create Manual Backup";
+      }
+
+      const ret = data.retention_settings || {};
+      if (completedRetentionInput && ret.completed_retention_days) {
+        completedRetentionInput.value = ret.completed_retention_days;
+      }
+      if (archivedRetentionInput && ret.archived_retention_days) {
+        archivedRetentionInput.value = ret.archived_retention_days;
+      }
+      if (autoBackupIntervalInput && ret.auto_backup_interval_minutes) {
+        autoBackupIntervalInput.value = ret.auto_backup_interval_minutes;
+      }
+      if (autoBackupEnabledCheck && ret.auto_backup_enabled !== undefined) {
+        autoBackupEnabledCheck.checked = ret.auto_backup_enabled === "1";
+      }
+    } catch {
+      if (kpiDbStatus) {
+        kpiDbStatus.textContent = "Error";
+        kpiDbStatus.style.color = "var(--error-text)";
+      }
+    }
+  }
+
+  async function loadJourneysLifecycle() {
+    if (!activeJourneysBody) return;
+    try {
+      const data = await fetchJson("/api/admin/journeys?status=ALL");
+      const all = data.journeys || [];
+      const active = all.filter((j) => j.status === "Active");
+      const completed = all.filter((j) => j.status === "Completed");
+      const archived = all.filter((j) => j.status === "Archived");
+
+      activeJourneysBody.innerHTML =
+        active.length === 0
+          ? `<tr><td colspan="6" class="empty-cell">No active journeys.</td></tr>`
+          : active
+              .map(
+                (j) => `
+                  <tr>
+                    <td><code>${escapeHtml(j.trip_id)}</code></td>
+                    <td><strong>${escapeHtml(j.bus_number)}</strong><br><small>${escapeHtml(j.route_name)}</small></td>
+                    <td>${escapeHtml(j.driver_name || "Unassigned")}<br><small>${escapeHtml(j.conductor_name || "Conductor")}</small></td>
+                    <td><small>${escapeHtml(j.started_at)}</small></td>
+                    <td>${escapeHtml(j.ticket_count)} / ${escapeHtml(j.total_passengers)} pax</td>
+                    <td>
+                      <button type="button" class="btn btn-primary btn-sm admin-complete-journey-btn" data-id="${j.journey_id}" data-trip="${escapeHtml(j.trip_id)}">Complete Journey</button>
+                    </td>
+                  </tr>
+                `
+              )
+              .join("");
+
+      completedJourneysBody.innerHTML =
+        completed.length === 0
+          ? `<tr><td colspan="6" class="empty-cell">No completed journeys yet.</td></tr>`
+          : completed
+              .map(
+                (j) => `
+                  <tr>
+                    <td><code>${escapeHtml(j.trip_id)}</code></td>
+                    <td><strong>${escapeHtml(j.bus_number)}</strong><br><small>${escapeHtml(j.route_name)}</small></td>
+                    <td>${escapeHtml(j.driver_name || "Unassigned")}<br><small>${escapeHtml(j.conductor_name || "Conductor")}</small></td>
+                    <td><small>${escapeHtml(j.started_at)} &rarr; ${escapeHtml(j.completed_at || "")}</small></td>
+                    <td>${escapeHtml(j.ticket_count)} / ${escapeHtml(j.total_passengers)} pax</td>
+                    <td>
+                      <button type="button" class="btn btn-secondary btn-sm admin-archive-journey-btn" data-id="${j.journey_id}" data-trip="${escapeHtml(j.trip_id)}">Archive Journey</button>
+                    </td>
+                  </tr>
+                `
+              )
+              .join("");
+
+      archivedJourneysBody.innerHTML =
+        archived.length === 0
+          ? `<tr><td colspan="6" class="empty-cell">No archived journeys yet.</td></tr>`
+          : archived
+              .map(
+                (j) => `
+                  <tr>
+                    <td><code>${escapeHtml(j.trip_id)}</code></td>
+                    <td><strong>${escapeHtml(j.bus_number)}</strong><br><small>${escapeHtml(j.route_name)}</small></td>
+                    <td>${escapeHtml(j.driver_name || "Unassigned")}<br><small>${escapeHtml(j.conductor_name || "Conductor")}</small></td>
+                    <td>
+                      <small>${escapeHtml(j.archived_at || "")}</small><br>
+                      ${j.has_active_hold ? `<span class="status-pill pill-red">Legal / Incident Hold</span>` : `<span class="status-pill pill-green">No Active Hold</span>`}
+                    </td>
+                    <td>${escapeHtml(j.ticket_count)} / ${escapeHtml(j.total_passengers)} pax</td>
+                    <td>
+                      <div class="action-btn-group">
+                        <button type="button" class="btn btn-secondary btn-sm admin-restore-journey-btn" data-id="${j.journey_id}" data-trip="${escapeHtml(j.trip_id)}">Restore</button>
+                        <button type="button" class="btn btn-ghost btn-sm admin-delete-journey-btn" data-id="${j.journey_id}" data-trip="${escapeHtml(j.trip_id)}">Permanent Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                `
+              )
+              .join("");
+    } catch (err) {
+      activeJourneysBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+
+  async function refreshJourneyViews() {
+    await Promise.all([loadJourneysLifecycle(), loadDashboardOverview(), runAdminSearch(), loadSystemAuditLogs()]);
+  }
+
+  document.getElementById("adminJourneyRetentionCard")?.addEventListener("click", async (e) => {
+    const completeBtn = e.target.closest(".admin-complete-journey-btn");
+    const archiveBtn = e.target.closest(".admin-archive-journey-btn");
+    const restoreBtn = e.target.closest(".admin-restore-journey-btn");
+    const deleteBtn = e.target.closest(".admin-delete-journey-btn");
+
+    if (!completeBtn && !archiveBtn && !restoreBtn && !deleteBtn) return;
+    hideAlert(journeyLifecycleFeedback);
+
+    try {
+      if (completeBtn) {
+        const trip = completeBtn.getAttribute("data-trip");
+        if (!window.confirm(`Complete journey ${trip}?\n\nNo new tickets can be added after completion, and all passenger & ticket records will be preserved.`)) return;
+        const res = await fetchJson(`/api/journeys/${completeBtn.getAttribute("data-id")}/complete`, {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        });
+        showAlert(journeyLifecycleFeedback, res.message, "success");
+      } else if (archiveBtn) {
+        const trip = archiveBtn.getAttribute("data-trip");
+        if (!window.confirm(`Archive completed journey ${trip}?\n\nOnly the journey record moves to Archived Journeys. Passenger profiles and permanent Reference IDs remain active.`)) return;
+        const res = await fetchJson(`/api/admin/journeys/${archiveBtn.getAttribute("data-id")}/archive`, {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        });
+        showAlert(journeyLifecycleFeedback, res.message, "success");
+      } else if (restoreBtn) {
+        const trip = restoreBtn.getAttribute("data-trip");
+        if (!window.confirm(`Restore archived journey ${trip} back to Completed Journeys?`)) return;
+        const res = await fetchJson(`/api/admin/journeys/${restoreBtn.getAttribute("data-id")}/restore`, {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        });
+        showAlert(journeyLifecycleFeedback, res.message, "success");
+      } else if (deleteBtn) {
+        const trip = deleteBtn.getAttribute("data-trip");
+        if (!window.confirm(`PERMANENT DELETION WARNING for Archived Journey ${trip}:\n\nThis removes the archived journey and its trip tickets while preserving permanent passenger profiles and Reference IDs. Proceed?`)) return;
+        const reason = window.prompt(`Enter audit reason for permanent deletion of ${trip}:`, "Retention policy cleanup approved");
+        if (!reason) return;
+        const res = await fetchJson(`/api/admin/journeys/${deleteBtn.getAttribute("data-id")}/delete-permanent`, {
+          method: "POST",
+          body: JSON.stringify({ confirm_permanent_delete: true, reason }),
+        });
+        showAlert(journeyLifecycleFeedback, res.message, "success");
+      }
+      await refreshJourneyViews();
+    } catch (err) {
+      showAlert(journeyLifecycleFeedback, err.message);
+    }
+  });
+
+  retentionSettingsForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideAlert(journeyLifecycleFeedback);
+    try {
+      const res = await fetchJson("/api/admin/retention", {
+        method: "POST",
+        body: JSON.stringify({
+          completed_retention_days: Number(completedRetentionInput.value),
+          archived_retention_days: Number(archivedRetentionInput.value),
+          auto_backup_interval_minutes: Number(autoBackupIntervalInput.value),
+          auto_backup_enabled: autoBackupEnabledCheck.checked,
+        }),
+      });
+      showAlert(journeyLifecycleFeedback, res.message, "success");
+      await Promise.all([loadDashboardOverview(), loadSystemAuditLogs()]);
+    } catch (err) {
+      showAlert(journeyLifecycleFeedback, err.message);
+    }
+  });
+
+  refreshAllJourneysBtn?.addEventListener("click", loadJourneysLifecycle);
+
+  // Backups & Recovery
+  async function loadBackups() {
+    if (!backupsTableBody) return;
+    try {
+      const data = await fetchJson("/api/admin/backups");
+      const latest = data.latest_backup;
+      if (latest) {
+        const counts = latest.record_counts || {};
+        backupSummaryBox.innerHTML = `
+          <div class="kv-list">
+            <div class="kv-row"><span>Last Successful Backup</span><strong>${escapeHtml(latest.created_at)} (${escapeHtml(latest.backup_type)})</strong></div>
+            <div class="kv-row"><span>Backup Status &amp; Availability</span><span class="status-pill pill-green">${escapeHtml(latest.status)} &bull; Available on Storage</span></div>
+            <div class="kv-row"><span>Latest File &amp; Size</span><code>${escapeHtml(latest.filename)}</code> (${escapeHtml(latest.size_bytes)} bytes)</div>
+            <div class="kv-row"><span>Storage Directory</span><code>${escapeHtml(data.storage_location)}</code></div>
+            <div class="kv-row"><span>Backed-Up Records</span><span>Passengers: ${escapeHtml(counts.passengers ?? 0)} &bull; Contacts: ${escapeHtml(counts.emergency_contacts ?? 0)} &bull; Journeys: ${escapeHtml(counts.journeys ?? 0)} &bull; Tickets: ${escapeHtml(counts.tickets ?? 0)} &bull; Incidents: ${escapeHtml(counts.emergency_incidents ?? 0)}</span></div>
+          </div>
+        `;
+      } else {
+        backupSummaryBox.innerHTML = `
+          <div class="kv-list">
+            <div class="kv-row"><span>Backup Availability</span><span class="status-pill pill-amber">No verified backup yet</span></div>
+            <div class="kv-row"><span>Storage Directory</span><code>${escapeHtml(data.storage_location)}</code></div>
+          </div>
+        `;
+      }
+
+      const rows = data.backups || [];
+      if (rows.length === 0) {
+        backupsTableBody.innerHTML = `<tr><td colspan="6" class="empty-cell">No backup history recorded yet. Click Create Manual Backup.</td></tr>`;
+        return;
+      }
+
+      backupsTableBody.innerHTML = rows
+        .map((b) => {
+          const counts = b.record_counts || {};
+          const availPill = b.file_available
+            ? `<span class="status-pill pill-green">Completed &bull; Available</span>`
+            : `<span class="status-pill pill-red">${escapeHtml(b.status)} &bull; Unavailable</span>`;
+          const actions = b.file_available
+            ? `
+              <div class="action-btn-group">
+                <button type="button" class="btn btn-secondary btn-sm restore-backup-btn" data-id="${b.id}" data-file="${escapeHtml(b.filename)}" data-mode="merge">Safe Merge Restore</button>
+                <button type="button" class="btn btn-ghost btn-sm restore-backup-btn" data-id="${b.id}" data-file="${escapeHtml(b.filename)}" data-mode="snapshot">Snapshot Restore</button>
+              </div>
+            `
+            : `<small>N/A</small>`;
+          return `
+            <tr>
+              <td><small>${escapeHtml(b.created_at)}</small></td>
+              <td><code>${escapeHtml(b.filename)}</code><br><small>${escapeHtml(b.backup_type)} by ${escapeHtml(b.created_by)}</small></td>
+              <td>${availPill}</td>
+              <td><small>${escapeHtml(b.size_bytes)} B<br>Pax:${escapeHtml(counts.passengers ?? 0)} J:${escapeHtml(counts.journeys ?? 0)} T:${escapeHtml(counts.tickets ?? 0)}</small></td>
+              <td><code>${escapeHtml((b.sha256_checksum || "").slice(0, 12) || "--")}</code></td>
+              <td>${actions}</td>
+            </tr>
+          `;
+        })
+        .join("");
+    } catch (err) {
+      backupsTableBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+
+  createManualBackupBtn?.addEventListener("click", async () => {
+    hideAlert(backupFeedback);
+    try {
+      const res = await fetchJson("/api/admin/backups/create", {
+        method: "POST",
+        body: JSON.stringify({ notes: "Manual Admin Emergency Backup" }),
+      });
+      showAlert(backupFeedback, res.message, "success");
+      await Promise.all([loadBackups(), loadDashboardOverview(), loadSystemAuditLogs()]);
+    } catch (err) {
+      showAlert(backupFeedback, err.message);
+    }
+  });
+
+  runScheduledBackupBtn?.addEventListener("click", async () => {
+    hideAlert(backupFeedback);
+    try {
+      const res = await fetchJson("/api/admin/backups/run-scheduled", {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      });
+      showAlert(backupFeedback, res.message, "success");
+      await Promise.all([loadBackups(), loadDashboardOverview(), loadSystemAuditLogs()]);
+    } catch (err) {
+      showAlert(backupFeedback, err.message);
+    }
+  });
+
+  refreshBackupsBtn?.addEventListener("click", loadBackups);
+
+  backupsTableBody?.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".restore-backup-btn");
+    if (!btn) return;
+    hideAlert(backupFeedback);
+
+    const id = btn.getAttribute("data-id");
+    const file = btn.getAttribute("data-file");
+    const mode = btn.getAttribute("data-mode");
+    const msg =
+      mode === "merge"
+        ? `Run SAFE MERGE RECOVERY from ${file}?\n\nA Pre-Restore Safety backup of your current database will be created first. Missing records from the backup will be restored without overwriting existing records.`
+        : `Run FULL SNAPSHOT RESTORE from ${file}?\n\nA Pre-Restore Safety backup of your current database will be created first so no data is permanently lost. Confirm snapshot restore?`;
+    if (!window.confirm(msg)) return;
+
+    try {
+      const res = await fetchJson(`/api/admin/backups/${id}/restore`, {
+        method: "POST",
+        body: JSON.stringify({
+          confirm: true,
+          restore_mode: mode,
+          confirm_overwrite: mode === "snapshot",
+        }),
+      });
+      showAlert(backupFeedback, res.message, "success");
+      await Promise.all([
+        loadBackups(),
+        loadDashboardOverview(),
+        loadJourneysLifecycle(),
+        runAdminSearch(),
+        loadSystemAuditLogs(),
+      ]);
+    } catch (err) {
+      showAlert(backupFeedback, err.message);
+    }
+  });
+
+  // Emergency Incidents & Legal Hold
+  async function loadIncidents() {
+    if (!incidentsTableBody) return;
+    try {
+      const data = await fetchJson("/api/admin/incidents");
+      const rows = data.incidents || [];
+      if (rows.length === 0) {
+        incidentsTableBody.innerHTML = `<tr><td colspan="6" class="empty-cell">No emergency incidents recorded.</td></tr>`;
+        return;
+      }
+      incidentsTableBody.innerHTML = rows
+        .map((i) => {
+          const pill =
+            i.status === "Resolved"
+              ? `<span class="status-pill pill-green">Resolved</span>`
+              : `<span class="status-pill pill-red">${escapeHtml(i.status)}</span>`;
+          const holdText = i.legal_hold ? `<br><span class="status-pill pill-amber">Legal Hold Active</span>` : "";
+          const actionBtn =
+            i.status === "Resolved"
+              ? `<small>Closed ${escapeHtml(i.resolved_at || "")}</small>`
+              : `<button type="button" class="btn btn-secondary btn-sm resolve-incident-btn" data-id="${i.id}">Resolve &amp; Release Hold</button>`;
+          return `
+            <tr>
+              <td><code>${escapeHtml(i.incident_code)}</code><br><small>${escapeHtml(i.created_at)}</small></td>
+              <td>${escapeHtml(i.trip_id || "General")}<br><small>${escapeHtml(i.bus_number || "--")}</small></td>
+              <td><strong>${escapeHtml(i.incident_type)}</strong><br><small>Severity: ${escapeHtml(i.severity)}</small></td>
+              <td class="msg-cell">${escapeHtml(i.description)}</td>
+              <td>${pill}${holdText}</td>
+              <td>${actionBtn}</td>
+            </tr>
+          `;
+        })
+        .join("");
+    } catch (err) {
+      incidentsTableBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+
+  createIncidentForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideAlert(incidentsFeedback);
+    try {
+      const res = await fetchJson("/api/admin/incidents", {
+        method: "POST",
+        body: JSON.stringify({
+          trip_id: document.getElementById("incTripId").value.trim(),
+          incident_type: document.getElementById("incType").value.trim(),
+          severity: document.getElementById("incSeverity").value,
+          description: document.getElementById("incDescription").value.trim(),
+          legal_hold: document.getElementById("incLegalHold").checked,
+        }),
+      });
+      createIncidentForm.reset();
+      document.getElementById("incLegalHold").checked = true;
+      showAlert(incidentsFeedback, res.message, "success");
+      await Promise.all([loadIncidents(), loadJourneysLifecycle(), loadDashboardOverview(), runAdminSearch(), loadSystemAuditLogs()]);
+    } catch (err) {
+      showAlert(incidentsFeedback, err.message);
+    }
+  });
+
+  incidentsTableBody?.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".resolve-incident-btn");
+    if (!btn) return;
+    hideAlert(incidentsFeedback);
+    try {
+      const res = await fetchJson(`/api/admin/incidents/${btn.getAttribute("data-id")}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "Resolved", legal_hold: false }),
+      });
+      showAlert(incidentsFeedback, res.message, "success");
+      await Promise.all([loadIncidents(), loadJourneysLifecycle(), loadDashboardOverview(), runAdminSearch(), loadSystemAuditLogs()]);
+    } catch (err) {
+      showAlert(incidentsFeedback, err.message);
+    }
+  });
+
+  refreshIncidentsBtn?.addEventListener("click", loadIncidents);
+
+  // System Audit Log
+  async function loadSystemAuditLogs() {
+    if (!systemAuditLogsBody) return;
+    try {
+      const data = await fetchJson("/api/admin/system-audit-logs");
+      const rows = data.logs || [];
+      if (rows.length === 0) {
+        systemAuditLogsBody.innerHTML = `<tr><td colspan="6" class="empty-cell">No system audit activities recorded yet.</td></tr>`;
+        return;
+      }
+      systemAuditLogsBody.innerHTML = rows
+        .map(
+          (l) => `
+            <tr>
+              <td><small>${escapeHtml(l.created_at)}</small></td>
+              <td>${escapeHtml(l.actor_username)} (${escapeHtml(l.actor_role)})</td>
+              <td><span class="status-pill pill-blue">${escapeHtml(l.category)}</span></td>
+              <td><code>${escapeHtml(l.action_type)}</code></td>
+              <td>${escapeHtml(l.target_entity)}</td>
+              <td class="msg-cell"><small>${escapeHtml(l.details || "")}</small></td>
+            </tr>
+          `
+        )
+        .join("");
+    } catch (err) {
+      systemAuditLogsBody.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+
+  refreshSystemAuditBtn?.addEventListener("click", loadSystemAuditLogs);
+
   // Initial Dashboard Load
+  loadDashboardOverview();
   runAdminSearch();
   loadNotificationLogs();
   loadAdminSchemes();
   loadSchemeReports();
   loadSchemeAuditLogs();
+  loadJourneysLifecycle();
+  loadBackups();
+  loadIncidents();
+  loadSystemAuditLogs();
 })();

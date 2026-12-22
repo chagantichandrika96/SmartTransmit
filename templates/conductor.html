@@ -15,6 +15,20 @@
   </div>
 </section>
 
+<section class="section-block no-print" style="padding-bottom:0;">
+  <div class="container">
+    <div id="syncStatusBar" class="info-banner" style="padding:12px 18px; margin-bottom:12px;">
+      <div>
+        <strong>Connection &amp; Sync Status:</strong>
+        <span id="syncStatusText" class="status-pill pill-green">Online &bull; 0 Pending Sync</span>
+      </div>
+      <div class="info-banner-actions">
+        <button type="button" id="syncNowBtn" class="btn btn-secondary btn-sm hidden">Sync Pending Records</button>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="section-block">
   <div class="container etm-workspace">
     <!-- Electronic Ticket Machine Console -->
@@ -290,6 +304,43 @@
                 </td>
               </tr>
             {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Active Journeys & Journey Completion -->
+<section class="section-block no-print">
+  <div class="container">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>Active Journeys &amp; Journey Completion</h2>
+          <p class="card-desc">Complete an active bus journey once the trip finishes. Completed journeys preserve all passenger manifests and tickets and prevent new tickets from being added to that trip.</p>
+        </div>
+        <button type="button" id="refreshConductorJourneysBtn" class="btn btn-secondary btn-sm">Refresh Trips</button>
+      </div>
+
+      <div id="conductorJourneysFeedback" class="alert hidden" role="alert"></div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Trip ID</th>
+              <th>Bus / Service</th>
+              <th>Route</th>
+              <th>Driver</th>
+              <th>Started At</th>
+              <th>Tickets / Onboard</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="conductorJourneysBody">
+            <tr><td colspan="8" class="empty-cell">Loading active journeys...</td></tr>
           </tbody>
         </table>
       </div>

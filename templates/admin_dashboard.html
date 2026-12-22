@@ -28,17 +28,64 @@
       It does <strong>not</strong> send real SMS messages, place phone calls, contact real individuals, or connect to APSRTC/government systems.
     </div>
 
-    <!-- Search Filters -->
-    <div class="card">
+    <!-- Admin KPI & System Health Summary Strip -->
+    <div class="hero-stats" style="grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin-bottom: 18px;" id="adminKpiGrid">
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiPassengers">--</span>
+        <span class="stat-label">Registered Passengers</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiActiveJourneys">--</span>
+        <span class="stat-label">Active Journeys</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiCompletedJourneys">--</span>
+        <span class="stat-label">Completed Journeys</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiArchivedJourneys">--</span>
+        <span class="stat-label">Archived Journeys</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiDbStatus" style="font-size:1.15rem;">Checking...</span>
+        <span class="stat-label" id="kpiDbDetail">Centralized Database</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiSyncStatus" style="font-size:1.15rem;">0 Pending</span>
+        <span class="stat-label">Synchronization Status</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-value" id="kpiLatestBackup" style="font-size:1rem;">No Backup Yet</span>
+        <span class="stat-label" id="kpiBackupDetail">Latest Backup Status</span>
+      </div>
+    </div>
+
+    <!-- Quick Module Navigation Bar -->
+    <div class="card" style="padding:14px 20px; margin-bottom:20px;">
+      <div class="header-controls" style="justify-content:space-between;">
+        <strong>Admin Sections:</strong>
+        <div class="chip-group" style="margin-top:0;">
+          <a href="#adminSearchCard" class="ref-chip" style="text-decoration:none;">Control Room Search</a>
+          <a href="#adminJourneyRetentionCard" class="ref-chip" style="text-decoration:none;">Journeys &amp; Retention</a>
+          <a href="#adminBackupRecoveryCard" class="ref-chip" style="text-decoration:none;">Backup &amp; Recovery</a>
+          <a href="#adminIncidentsCard" class="ref-chip" style="text-decoration:none;">Emergency Incidents</a>
+          <a href="#adminSchemeConfigCard" class="ref-chip" style="text-decoration:none;">Concessions &amp; Reports</a>
+          <a href="#adminSystemAuditCard" class="ref-chip" style="text-decoration:none;">Audit Logs</a>
+        </div>
+      </div>
+    </div>
+
+    <!-- Search Filters (Emergency Control Room: Active, Completed & Archived) -->
+    <div class="card" id="adminSearchCard">
       <div class="card-header">
         <div>
-          <h2>Search Journeys &amp; Linked Passengers</h2>
-          <p class="card-desc">Search by Bus Number, Trip ID, or Passenger Reference ID. Leave blank to inspect all active/recent journeys.</p>
+          <h2>Emergency Control Room &ndash; Journey &amp; Manifest Search</h2>
+          <p class="card-desc">Search across Active, Completed, and Archived journeys by Bus Number, Trip ID, Journey Date, Status, or Passenger Reference ID.</p>
         </div>
-        <span class="badge badge-outline">Emergency Contacts Authorized View</span>
+        <span class="badge badge-outline">Emergency Contacts &amp; Staff Authorized View</span>
       </div>
 
-      <form id="adminSearchForm" class="admin-search-grid">
+      <form id="adminSearchForm" class="admin-search-grid" style="grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));">
         <div class="form-group">
           <label for="searchBusNumber">Bus Number</label>
           <input type="text" id="searchBusNumber" list="demoBusesList" placeholder="e.g., ST-DEMO-1042" />
@@ -62,6 +109,21 @@
         <div class="form-group">
           <label for="adminSearchRefId">Passenger Reference ID</label>
           <input type="text" id="adminSearchRefId" placeholder="e.g., ST1001" />
+        </div>
+
+        <div class="form-group">
+          <label for="searchJourneyDate">Journey Date</label>
+          <input type="text" id="searchJourneyDate" placeholder="YYYY-MM-DD" maxlength="10" />
+        </div>
+
+        <div class="form-group">
+          <label for="searchJourneyStatus">Journey Status</label>
+          <select id="searchJourneyStatus">
+            <option value="ALL">All (Active, Completed, Archived)</option>
+            <option value="Active">Active</option>
+            <option value="Completed">Completed</option>
+            <option value="Archived">Archived</option>
+          </select>
         </div>
 
         <div class="form-actions align-end">
@@ -262,6 +324,247 @@
           </thead>
           <tbody id="schemeAuditLogsBody">
             <tr><td colspan="6" class="empty-cell">Loading audit log...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- =============================================================== -->
+    <!-- JOURNEY COMPLETION, ARCHIVING & DATA RETENTION MANAGEMENT       -->
+    <!-- =============================================================== -->
+    <div class="card" id="adminJourneyRetentionCard">
+      <div class="card-header">
+        <div>
+          <h2>Journey Lifecycle &amp; Data Retention Management</h2>
+          <p class="card-desc">
+            Manage Active, Completed, and Archived journeys separately. Completing or archiving a journey preserves all passenger profiles, permanent Reference IDs, and tickets.
+          </p>
+        </div>
+        <button type="button" id="refreshAllJourneysBtn" class="btn btn-secondary btn-sm">Refresh Journeys</button>
+      </div>
+
+      <div id="journeyLifecycleFeedback" class="alert hidden" role="alert"></div>
+
+      <!-- Data Retention & Auto-Backup Policy -->
+      <form id="retentionSettingsForm" class="result-panel" style="margin-bottom:18px;">
+        <div class="form-section-title" style="margin-top:0;">Configurable Data Retention &amp; Scheduled Backup Policy</div>
+        <div class="form-grid three-col">
+          <div class="form-group">
+            <label for="completedRetentionDays">Completed Journeys Retention (Days)</label>
+            <input type="number" id="completedRetentionDays" min="1" max="3650" value="90" required />
+          </div>
+          <div class="form-group">
+            <label for="archivedRetentionDays">Archived Journeys Retention (Days)</label>
+            <input type="number" id="archivedRetentionDays" min="1" max="3650" value="365" required />
+          </div>
+          <div class="form-group">
+            <label for="autoBackupIntervalMin">Scheduled Backup Interval (Minutes)</label>
+            <input type="number" id="autoBackupIntervalMin" min="5" max="1440" value="60" required />
+          </div>
+        </div>
+        <div class="header-controls" style="justify-content:space-between; margin-top:8px;">
+          <label class="checkbox-label">
+            <input type="checkbox" id="autoBackupEnabled" checked />
+            <span>Enable Automatic Scheduled Backups</span>
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">Save Retention Policy</button>
+        </div>
+      </form>
+
+      <!-- Active Journeys Section -->
+      <div class="form-section-title">Active Journeys</div>
+      <div class="table-responsive" style="margin-bottom:18px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Trip ID</th>
+              <th>Bus / Route</th>
+              <th>Driver / Conductor</th>
+              <th>Started At</th>
+              <th>Tickets / Pax</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="activeJourneysBody">
+            <tr><td colspan="6" class="empty-cell">Loading active journeys...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Completed Journeys Section -->
+      <div class="form-section-title">Completed Journeys</div>
+      <div class="table-responsive" style="margin-bottom:18px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Trip ID</th>
+              <th>Bus / Route</th>
+              <th>Driver / Conductor</th>
+              <th>Started &rarr; Completed</th>
+              <th>Tickets / Pax</th>
+              <th>Admin Action</th>
+            </tr>
+          </thead>
+          <tbody id="completedJourneysBody">
+            <tr><td colspan="6" class="empty-cell">Loading completed journeys...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Archived Journeys Section -->
+      <div class="form-section-title">Archived Journeys (Passenger Profiles &amp; Reference IDs Preserved)</div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Trip ID</th>
+              <th>Bus / Route</th>
+              <th>Driver / Conductor</th>
+              <th>Archived At / Hold Status</th>
+              <th>Tickets / Pax</th>
+              <th>Admin Actions</th>
+            </tr>
+          </thead>
+          <tbody id="archivedJourneysBody">
+            <tr><td colspan="6" class="empty-cell">Loading archived journeys...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- =============================================================== -->
+    <!-- EMERGENCY BACKUP & RECOVERY SYSTEM                              -->
+    <!-- =============================================================== -->
+    <div class="card" id="adminBackupRecoveryCard">
+      <div class="card-header">
+        <div>
+          <h2>Emergency Backup &amp; Recovery System</h2>
+          <p class="card-desc">Create verified SQLite online backups, inspect durable storage &amp; checksums, and safely restore without silently overwriting existing records.</p>
+        </div>
+        <div class="header-controls">
+          <button type="button" id="createManualBackupBtn" class="btn btn-primary btn-sm">Create Manual Backup</button>
+          <button type="button" id="runScheduledBackupBtn" class="btn btn-secondary btn-sm">Run Scheduled Backup Now</button>
+          <button type="button" id="refreshBackupsBtn" class="btn btn-ghost btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div id="backupFeedback" class="alert hidden" role="alert"></div>
+
+      <div id="backupSummaryBox" class="result-panel" style="margin-bottom:16px;">
+        <p class="empty-cell" style="padding:8px !important;">Loading backup and database status...</p>
+      </div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Created At</th>
+              <th>Filename &amp; Type</th>
+              <th>Status / Availability</th>
+              <th>Size / Record Counts</th>
+              <th>Checksum (SHA-256)</th>
+              <th>Recovery Actions</th>
+            </tr>
+          </thead>
+          <tbody id="backupsTableBody">
+            <tr><td colspan="6" class="empty-cell">Loading backup logs...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- =============================================================== -->
+    <!-- EMERGENCY INCIDENTS & LEGAL HOLD MANAGEMENT                     -->
+    <!-- =============================================================== -->
+    <div class="card" id="adminIncidentsCard">
+      <div class="card-header">
+        <div>
+          <h2>Emergency Incidents &amp; Legal Hold Protection</h2>
+          <p class="card-desc">Journeys with Open/Investigating incidents or active Legal Holds are protected from retention deletion.</p>
+        </div>
+        <button type="button" id="refreshIncidentsBtn" class="btn btn-secondary btn-sm">Refresh Incidents</button>
+      </div>
+
+      <div id="incidentsFeedback" class="alert hidden" role="alert"></div>
+
+      <form id="createIncidentForm" class="result-panel" style="margin-bottom:16px;">
+        <div class="form-grid three-col">
+          <div class="form-group">
+            <label for="incTripId">Trip ID (Optional)</label>
+            <input type="text" id="incTripId" list="demoTripsList" placeholder="e.g., TRP-1042-001" />
+          </div>
+          <div class="form-group">
+            <label for="incType">Incident Type <span class="req">*</span></label>
+            <input type="text" id="incType" placeholder="e.g., Breakdown / Safety Hold" required maxlength="80" />
+          </div>
+          <div class="form-group">
+            <label for="incSeverity">Severity</label>
+            <select id="incSeverity">
+              <option value="High">High</option>
+              <option value="Critical">Critical</option>
+              <option value="Medium">Medium</option>
+              <option value="Low">Low</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="incDescription">Incident Description <span class="req">*</span></label>
+          <input type="text" id="incDescription" placeholder="Describe emergency incident details..." required maxlength="300" />
+        </div>
+        <div class="header-controls" style="justify-content:space-between;">
+          <label class="checkbox-label">
+            <input type="checkbox" id="incLegalHold" checked />
+            <span>Place Legal Hold (prevents retention deletion)</span>
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">Record Emergency Incident</button>
+        </div>
+      </form>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Incident Code</th>
+              <th>Trip / Bus</th>
+              <th>Type &amp; Severity</th>
+              <th>Description</th>
+              <th>Status / Legal Hold</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="incidentsTableBody">
+            <tr><td colspan="6" class="empty-cell">Loading incidents...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- =============================================================== -->
+    <!-- UNIFIED SYSTEM AUDIT LOG (BACKUP, JOURNEY, RETENTION, INCIDENT) -->
+    <!-- =============================================================== -->
+    <div class="card" id="adminSystemAuditCard">
+      <div class="card-header">
+        <div>
+          <h2>System Activity &amp; Retention Audit History</h2>
+          <p class="card-desc">Complete audit trail of backups, restorations, journey completions, archiving, restores, retention changes, and deletions.</p>
+        </div>
+        <button type="button" id="refreshSystemAuditBtn" class="btn btn-secondary btn-sm">Refresh Audit History</button>
+      </div>
+
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Date / Time</th>
+              <th>Admin / Actor</th>
+              <th>Category</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="systemAuditLogsBody">
+            <tr><td colspan="6" class="empty-cell">Loading audit history...</td></tr>
           </tbody>
         </table>
       </div>

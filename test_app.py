@@ -445,3 +445,214 @@ def test_conductor_four_passenger_categories_and_admin_concession(client_and_db)
     assert saved_rows[t_sr["ticket_id"]]["scheme_name"] == "Senior Citizen"
     assert saved_rows[t_sr["ticket_id"]]["concession_amount"] == 24.0
     assert saved_rows[t_sr["ticket_id"]]["final_payable_amount"] == 36.0
+
+
+def test_backup_recovery_centralized_db_journey_lifecycle_and_retention(client_and_db, tmp_path: Path, monkeypatch):
+    client, db_file = client_and_db
+    monkeypatch.setenv("SMARTTRANSIT_BACKUP_DIR", str(tmp_path / "bkp"))
+
+    # Unauthorized users cannot access backup, restore, retention, deletion, or incident APIs
+    assert client.get("/api/admin/backups").status_code == 401
+    assert client.post("/api/admin/backups/create", json={}).status_code == 401
+    assert client.post("/api/admin/backups/1/restore", json={"confirm": True}).status_code == 401
+    assert client.post("/api/admin/journeys/1/archive", json={"confirm": True}).status_code == 401
+    assert client.post("/api/admin/journeys/1/restore", json={"confirm": True}).status_code == 401
+    assert client.post("/api/admin/journeys/1/delete-permanent", json={"confirm_permanent_delete": True, "reason": "x"}).status_code == 401
+    assert client.post("/api/admin/retention", json={"completed_retention_days": 30}).status_code == 401
+    assert client.post("/api/journeys/1/complete", json={"confirm": True}).status_code == 401
+
+    # Conductor cannot access Admin-only backup, archive, retention, or deletion APIs (403)
+    client.post("/conductor/login", data={"username": "conductor", "password": "Conductor@2026"})
+    assert client.get("/api/admin/backups").status_code == 403
+    assert client.post("/api/admin/backups/create", json={}).status_code == 403
+    assert client.post("/api/admin/journeys/1/archive", json={"confirm": True}).status_code == 403
+    assert client.post("/api/admin/retention", json={"completed_retention_days": 30}).status_code == 403
+
+    # 1. Existing passenger ST1001 creates a ticket on active journey 1, then completes journey 1
+    comp_resp = client.post("/api/journeys/1/complete", json={"confirm": True})
+    assert comp_resp.status_code == 200
+    assert comp_resp.get_json()["status"] == "Completed"
+
+    # 2. Completed journey cannot receive new tickets (409)
+    blocked_tkt = client.post(
+        "/api/conductor/issue-ticket",
+        json={
+            "reference_id": "ST1001",
+            "bus_id": 1,
+            "route_id": 1,
+            "journey_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Guntur Terminal",
+            "passenger_count": 1,
+            "boarding_confirmed": True,
+        },
+    )
+    assert blocked_tkt.status_code == 409
+
+    # 3. Same passenger ST1001 can start a new separate journey using their SAME permanent Reference ID
+    new_trip_tkt = client.post(
+        "/api/conductor/issue-ticket",
+        json={
+            "reference_id": "ST1001",
+            "bus_id": 1,
+            "route_id": 1,
+            "boarding_point": "Vijayawada Central",
+            "destination": "Guntur Terminal",
+            "passenger_count": 1,
+            "passenger_category": "STREE_SHAKTI",
+            "boarding_confirmed": True,
+        },
+    )
+    assert new_trip_tkt.status_code == 201
+    t_new = new_trip_tkt.get_json()["ticket"]
+    assert t_new["reference_id"] == "ST1001"
+    assert t_new["trip_id"] != "TRP-1042-001"
+
+    # 4. Offline Sync deduplication: sending same client_op_id twice creates only ONE ticket
+    op_payload = {
+        "operations": [
+            {
+                "client_op_id": "OP-OFFLINE-TEST-001",
+                "entity_type": "issue_ticket",
+                "payload": {
+                    "reference_id": "ST1005",
+                    "bus_id": 1,
+                    "route_id": 1,
+                    "boarding_point": "Tadepalli",
+                    "destination": "Guntur Terminal",
+                    "passenger_count": 1,
+                    "passenger_category": "GENERAL",
+                },
+            }
+        ]
+    }
+    sync1 = client.post("/api/sync/push", json=op_payload)
+    assert sync1.status_code == 200
+    assert sync1.get_json()["results"][0]["status"] == "Synced"
+
+    sync2 = client.post("/api/sync/push", json=op_payload)
+    assert sync2.status_code == 200
+    assert sync2.get_json()["results"][0]["status"] == "Duplicate Skipped"
+
+    # 5. Admin logs in: test Backup creation, Safe Merge Recovery, Archiving, Restore, Retention & Incident Hold
+    client.post("/admin/login", data={"username": "admin", "password": "SmartTransit@2026"})
+
+    ov = client.get("/api/admin/dashboard-overview").get_json()
+    assert ov["db_status"]["healthy"] is True
+    assert ov["kpis"]["completed_journeys"] >= 1
+
+    # Create Manual Backup & Scheduled Backup
+    bkp1 = client.post("/api/admin/backups/create", json={"notes": "Test manual backup"})
+    assert bkp1.status_code == 201
+    bkp1_id = bkp1.get_json()["backup"]["id"]
+
+    bkp_sched = client.post("/api/admin/backups/run-scheduled", json={"force": True})
+    assert bkp_sched.status_code == 201
+
+    # Register ST1006 AFTER backup1 so we verify Safe Merge Restore does NOT overwrite/delete ST1006
+    client.post(
+        "/api/passengers/register",
+        json={
+            "full_name": "After Backup Passenger",
+            "age": 30,
+            "mobile_number": "9000007777",
+            "ec1_name": "EC One",
+            "ec1_mobile": "9000007778",
+            "ec2_name": "EC Two",
+            "ec2_mobile": "9000007779",
+            "consent_accepted": True,
+        },
+    )
+
+    # Simulate data loss on journey 1's archive/deletion or verify merge restore preserves ST1006
+    restore_res = client.post(
+        f"/api/admin/backups/{bkp1_id}/restore",
+        json={"confirm": True, "restore_mode": "merge"},
+    )
+    assert restore_res.status_code == 200
+    assert restore_res.get_json()["safety_backup"]
+    # ST1006 created after backup1 must STILL exist (never silently overwritten)
+    st1006 = client.get("/api/passengers/search?ref_id=ST1006")
+    assert st1006.status_code == 200
+
+    # Archive completed journey 1 -> passenger ST1001 remains active & searchable
+    arch_resp = client.post("/api/admin/journeys/1/archive", json={"confirm": True})
+    assert arch_resp.status_code == 200
+    assert arch_resp.get_json()["status"] == "Archived"
+    assert client.get("/api/passengers/search?ref_id=ST1001").status_code == 200
+
+    # Emergency Control Room retrieves archived journey with manifest, emergency contacts, driver & conductor
+    ecr_archived = client.get("/api/admin/search?status=Archived&trip_id=TRP-1042-001").get_json()["journeys"]
+    assert len(ecr_archived) == 1
+    assert ecr_archived[0]["driver_name"]
+    assert ecr_archived[0]["conductor_name"]
+    assert len(ecr_archived[0]["passengers"]) >= 1
+    assert len(ecr_archived[0]["passengers"][0]["emergency_contacts"]) == 2
+
+    # Place active emergency incident with Legal Hold on archived journey TRP-1042-001 -> blocks permanent deletion
+    inc_resp = client.post(
+        "/api/admin/incidents",
+        json={
+            "trip_id": "TRP-1042-001",
+            "incident_type": "Investigation Hold",
+            "severity": "High",
+            "description": "Hold for safety review",
+            "legal_hold": True,
+        },
+    )
+    assert inc_resp.status_code == 201
+    inc_id = inc_resp.get_json()["incident"]["id"]
+
+    blocked_del = client.post(
+        "/api/admin/journeys/1/delete-permanent",
+        json={"confirm_permanent_delete": True, "reason": "Cleanup test"},
+    )
+    assert blocked_del.status_code == 409
+
+    # Restore archived journey back to Completed
+    rest_j = client.post("/api/admin/journeys/1/restore", json={"confirm": True})
+    assert rest_j.status_code == 200
+    assert rest_j.get_json()["status"] == "Completed"
+
+    # Resolve incident & release hold, re-archive, then permanent delete preserves passenger ST1001
+    assert client.post(f"/api/admin/incidents/{inc_id}/status", json={"status": "Resolved", "legal_hold": False}).status_code == 200
+    assert client.post("/api/admin/journeys/1/archive", json={"confirm": True}).status_code == 200
+    del_ok = client.post(
+        "/api/admin/journeys/1/delete-permanent",
+        json={"confirm_permanent_delete": True, "reason": "Approved retention cleanup"},
+    )
+    assert del_ok.status_code == 200
+    # Permanent passenger ST1001 and emergency contacts MUST still exist
+    st1001_after = client.get("/api/passengers/search?ref_id=ST1001")
+    assert st1001_after.status_code == 200
+    assert len(st1001_after.get_json()["emergency_contacts"]) == 2
+
+    # Retention settings update + audit log check
+    ret_upd = client.post(
+        "/api/admin/retention",
+        json={
+            "completed_retention_days": 120,
+            "archived_retention_days": 730,
+            "auto_backup_enabled": True,
+            "auto_backup_interval_minutes": 30,
+        },
+    )
+    assert ret_upd.status_code == 200
+    audit_actions = {
+        row["action_type"]
+        for row in client.get("/api/admin/system-audit-logs").get_json()["logs"]
+    }
+    assert {
+        "BACKUP_CREATED",
+        "DATABASE_SAFE_MERGE_RESTORE",
+        "JOURNEY_COMPLETED",
+        "JOURNEY_ARCHIVED",
+        "JOURNEY_RESTORED",
+        "PERMANENT_DELETION_APPROVED",
+        "RETENTION_SETTING_CHANGED",
+    }.issubset(audit_actions)
+
+    # DB connection failure handling returns clean status without crashing
+    from database import check_db_health
+    bad_health = check_db_health(str(tmp_path / "nonexistent_dir_xyz\x00" / "bad.db"))
+    assert bad_health["healthy"] is False

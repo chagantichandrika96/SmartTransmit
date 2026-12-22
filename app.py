@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import date, datetime
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta
 from functools import wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,11 +28,16 @@ from flask import (
 from werkzeug.security import check_password_hash
 
 from database import (
+    check_db_health,
+    create_database_backup,
     generate_next_reference_id,
     generate_ticket_id,
     generate_trip_id,
+    get_backup_dir,
     get_connection,
     init_db,
+    log_system_audit,
+    restore_database_backup,
 )
 
 NAME_REGEX = re.compile(r"^[A-Za-z][A-Za-z\s.\-']{1,78}$")
@@ -286,6 +294,62 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def db() -> Any:
         return get_connection(app.config["DATABASE_PATH"])
 
+    @app.errorhandler(sqlite3.Error)
+    def handle_sqlite_error(exc: sqlite3.Error):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": f"Database error occurred: {exc}"}), 503
+        return render_template("forbidden.html", required_role="System Recovery", current_role="error", active_page=""), 503
+
+    def _run_scheduled_backup_if_due(force: bool = False) -> Optional[Dict[str, Any]]:
+        conn = db()
+        try:
+            settings = {
+                r["setting_key"]: r["setting_value"]
+                for r in conn.execute("SELECT setting_key, setting_value FROM system_settings").fetchall()
+            }
+        finally:
+            conn.close()
+
+        enabled = settings.get("auto_backup_enabled", "1") == "1"
+        if not enabled and not force:
+            return None
+        interval_min = max(5, int(settings.get("auto_backup_interval_minutes", "60") or "60"))
+        last_at = (settings.get("last_auto_backup_at") or "").strip()
+        due = force or not last_at
+        if last_at and not force:
+            try:
+                last_dt = datetime.strptime(last_at, "%Y-%m-%d %H:%M:%S")
+                due = datetime.now() >= last_dt + timedelta(minutes=interval_min)
+            except ValueError:
+                due = True
+        if due:
+            return create_database_backup(
+                db_path=app.config["DATABASE_PATH"],
+                backup_type="Scheduled",
+                created_by="scheduler",
+                notes="Automatic scheduled SQLite backup",
+            )
+        return None
+
+    def _start_auto_backup_worker() -> None:
+        if os.environ.get("SMARTTRANSIT_DISABLE_SCHEDULER") == "1":
+            return
+
+        def _worker() -> None:
+            while True:
+                time.sleep(300)
+                if app.config.get("TESTING"):
+                    continue
+                try:
+                    _run_scheduled_backup_if_due(force=False)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_worker, daemon=True, name="smarttransit-auto-backup")
+        t.start()
+
+    _start_auto_backup_worker()
+
     def _forbidden_page(required_role: str):
         role_label = "Emergency Admin" if required_role == "admin" else "Conductor"
         return (
@@ -298,8 +362,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             403,
         )
 
-    def role_required(required_role: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def role_required(*allowed_roles: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Enforce backend role-based access control on both HTML pages and JSON APIs."""
+        primary_role = allowed_roles[0]
 
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             @wraps(fn)
@@ -309,16 +374,16 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
                 if not current_role:
                     if is_api:
-                        label = "Emergency Admin" if required_role == "admin" else "Conductor"
+                        label = "Emergency Admin" if primary_role == "admin" else "Conductor / Admin"
                         return jsonify({"error": f"Unauthorized. {label} login is required."}), 401
-                    login_endpoint = "admin_login" if required_role == "admin" else "conductor_login"
+                    login_endpoint = "admin_login" if primary_role == "admin" else "conductor_login"
                     return redirect(url_for(login_endpoint, next=request.path))
 
-                if current_role != required_role:
+                if current_role not in allowed_roles:
                     if is_api:
-                        label = "Emergency Admin" if required_role == "admin" else "Conductor"
+                        label = "Emergency Admin" if primary_role == "admin" else "Conductor"
                         return jsonify({"error": f"Forbidden. {label} role is required."}), 403
-                    return _forbidden_page(required_role)
+                    return _forbidden_page(primary_role)
 
                 return fn(*args, **kwargs)
 
@@ -328,6 +393,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
     admin_required = role_required("admin")
     conductor_required = role_required("conductor")
+    staff_required = role_required("admin", "conductor")
 
     # ------------------------------------------------------------------
     # Page Routes
@@ -779,6 +845,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         boarding = (payload.get("boarding_point") or "").strip()
         destination = (payload.get("destination") or "").strip()
         boarding_confirmed = bool(payload.get("boarding_confirmed", True))
+        target_journey_id = payload.get("journey_id")
+        target_trip_id = (payload.get("trip_id") or "").strip().upper()
+        client_op_id = (payload.get("client_op_id") or "").strip()[:80]
         category_code = _normalize_passenger_category(payload.get("passenger_category"))
         if not category_code:
             return jsonify({"error": "Invalid passenger category / concession type."}), 400
@@ -787,6 +856,25 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         conn = db()
         try:
+            # Deduplicate synced offline requests via client_op_id
+            if client_op_id:
+                existing_sync = conn.execute(
+                    "SELECT result_ref FROM sync_queue WHERE client_op_id = ?", (client_op_id,)
+                ).fetchone()
+                if existing_sync and existing_sync["result_ref"]:
+                    existing_tkt = conn.execute(
+                        "SELECT ticket_id, reference_id, total_fare FROM tickets WHERE ticket_id = ?",
+                        (existing_sync["result_ref"],),
+                    ).fetchone()
+                    if existing_tkt:
+                        return jsonify(
+                            {
+                                "message": "Duplicate offline ticket skipped (already synchronized).",
+                                "duplicate_skipped": True,
+                                "ticket": dict(existing_tkt),
+                            }
+                        ), 200
+
             passenger = conn.execute(
                 "SELECT id, reference_id, full_name FROM passengers WHERE reference_id = ?",
                 (ref_id,),
@@ -802,6 +890,34 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             if not route:
                 return jsonify({"error": "Selected route not found."}), 404
 
+            # Block adding new tickets if an explicit Completed or Archived journey is targeted
+            explicit_journey = None
+            if target_journey_id not in (None, ""):
+                try:
+                    explicit_journey = conn.execute(
+                        "SELECT * FROM journeys WHERE id = ?", (int(target_journey_id),)
+                    ).fetchone()
+                except (TypeError, ValueError):
+                    return jsonify({"error": "Invalid journey_id."}), 400
+                if not explicit_journey:
+                    return jsonify({"error": "Target journey not found."}), 404
+            elif target_trip_id:
+                explicit_journey = conn.execute(
+                    "SELECT * FROM journeys WHERE UPPER(trip_id) = ?", (target_trip_id,)
+                ).fetchone()
+                if not explicit_journey:
+                    return jsonify({"error": f"Trip ID {target_trip_id} not found."}), 404
+
+            if explicit_journey and explicit_journey["status"] != "Active":
+                return jsonify(
+                    {
+                        "error": (
+                            f"Cannot add tickets to journey {explicit_journey['trip_id']} because its status is "
+                            f"'{explicit_journey['status']}'. Start or select an Active journey."
+                        )
+                    }
+                ), 409
+
             stops = json.loads(route["stops_json"])
             unit_fare, err = _compute_fare(stops, route["base_fare"], route["per_stop_fare"], boarding, destination)
             if err:
@@ -816,30 +932,42 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             total_fare = final_payable
             ts = _now_str()
 
-            # Find existing active journey for this bus and route, or start a new one
-            active_journey = conn.execute(
-                "SELECT id, trip_id FROM journeys WHERE bus_id = ? AND route_id = ? AND status = 'Active' ORDER BY id DESC LIMIT 1",
-                (bus_id, route_id),
-            ).fetchone()
-
-            if active_journey:
-                journey_id = active_journey["id"]
-                trip_id = active_journey["trip_id"]
+            if explicit_journey:
+                journey_id = explicit_journey["id"]
+                trip_id = explicit_journey["trip_id"]
             else:
-                # Close any older active journey on this bus before starting a new route trip
-                conn.execute(
-                    "UPDATE journeys SET status = 'Completed', completed_at = ? WHERE bus_id = ? AND status = 'Active'",
-                    (ts, bus_id),
-                )
-                trip_id = generate_trip_id(conn, bus["bus_number"])
-                jcur = conn.execute(
-                    """
-                    INSERT INTO journeys (trip_id, bus_id, route_id, status, started_at)
-                    VALUES (?, ?, ?, 'Active', ?)
-                    """,
-                    (trip_id, bus_id, route_id, ts),
-                )
-                journey_id = jcur.lastrowid
+                # Find existing active journey for this bus and route, or start a new one
+                active_journey = conn.execute(
+                    "SELECT id, trip_id FROM journeys WHERE bus_id = ? AND route_id = ? AND status = 'Active' ORDER BY id DESC LIMIT 1",
+                    (bus_id, route_id),
+                ).fetchone()
+
+                if active_journey:
+                    journey_id = active_journey["id"]
+                    trip_id = active_journey["trip_id"]
+                else:
+                    # Close any older active journey on this bus before starting a new route trip
+                    conn.execute(
+                        "UPDATE journeys SET status = 'Completed', completed_at = ?, completed_by = ? WHERE bus_id = ? AND status = 'Active'",
+                        (ts, session.get("conductor_username", "conductor"), bus_id),
+                    )
+                    trip_id = generate_trip_id(conn, bus["bus_number"])
+                    driver_row = conn.execute(
+                        "SELECT id FROM drivers WHERE assigned_bus = ? ORDER BY id ASC LIMIT 1",
+                        (bus["bus_number"],),
+                    ).fetchone()
+                    if not driver_row:
+                        driver_row = conn.execute("SELECT id FROM drivers ORDER BY id ASC LIMIT 1").fetchone()
+                    driver_id = driver_row["id"] if driver_row else None
+                    conductor_id = session.get("conductor_id")
+                    jcur = conn.execute(
+                        """
+                        INSERT INTO journeys (trip_id, bus_id, route_id, driver_id, conductor_id, status, started_at)
+                        VALUES (?, ?, ?, ?, ?, 'Active', ?)
+                        """,
+                        (trip_id, bus_id, route_id, driver_id, conductor_id, ts),
+                    )
+                    journey_id = jcur.lastrowid
 
             ticket_id = generate_ticket_id(conn)
             tcur = conn.execute(
@@ -899,6 +1027,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 ),
             )
             jp_id = jp_cur.lastrowid
+            if client_op_id:
+                conn.execute(
+                    """
+                    INSERT INTO sync_queue (client_op_id, entity_type, payload_json, status, result_ref, created_at, synced_at)
+                    VALUES (?, 'issue_ticket', ?, 'Synced', ?, ?, ?)
+                    """,
+                    (client_op_id, json.dumps(payload), ticket_id, ts, ts),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1020,6 +1156,266 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             }
         )
 
+    @app.route("/api/conductor/journeys", methods=["GET"])
+    @conductor_required
+    def api_conductor_journeys():
+        """List Active (and optionally recent Completed) journeys for Conductor journey completion."""
+        status_filter = (request.args.get("status") or "Active").strip()
+        conn = db()
+        try:
+            query = """
+                SELECT
+                    j.id AS journey_id,
+                    j.trip_id,
+                    j.status,
+                    j.started_at,
+                    j.completed_at,
+                    b.id AS bus_id,
+                    b.bus_number,
+                    b.service_category,
+                    r.id AS route_id,
+                    r.route_code,
+                    r.route_name,
+                    d.full_name AS driver_name,
+                    d.driver_code,
+                    COALESCE((SELECT COUNT(*) FROM journey_passengers jp WHERE jp.journey_id = j.id), 0) AS ticket_count,
+                    COALESCE((SELECT SUM(jp.passenger_count) FROM journey_passengers jp WHERE jp.journey_id = j.id AND jp.alighting_status = 'Onboard'), 0) AS onboard_count
+                FROM journeys j
+                JOIN buses b ON j.bus_id = b.id
+                JOIN routes r ON j.route_id = r.id
+                LEFT JOIN drivers d ON j.driver_id = d.id
+            """
+            params: List[Any] = []
+            if status_filter in {"Active", "Completed"}:
+                query += " WHERE j.status = ?"
+                params.append(status_filter)
+            else:
+                query += " WHERE j.status IN ('Active', 'Completed')"
+            query += " ORDER BY j.started_at DESC LIMIT 20"
+            rows = [dict(r) for r in conn.execute(query, params).fetchall()]
+        finally:
+            conn.close()
+        return jsonify({"journeys": rows})
+
+    @app.route("/api/journeys/<int:journey_id>/complete", methods=["POST"])
+    @staff_required
+    def api_complete_journey(journey_id: int):
+        """Mark an Active journey as Completed while preserving manifest, tickets, and passenger profiles."""
+        payload = request.get_json(silent=True) or {}
+        if not payload.get("confirm", False):
+            return jsonify({"error": "Confirmation is required to complete a journey."}), 400
+
+        actor_role = session.get("user_role", "staff")
+        actor_name = (
+            session.get("admin_username")
+            if actor_role == "admin"
+            else session.get("conductor_username", "conductor")
+        )
+
+        conn = db()
+        try:
+            journey = conn.execute(
+                "SELECT id, trip_id, status FROM journeys WHERE id = ?", (journey_id,)
+            ).fetchone()
+            if not journey:
+                return jsonify({"error": "Journey not found."}), 404
+            if journey["status"] == "Completed":
+                return jsonify({"error": f"Journey {journey['trip_id']} is already Completed."}), 409
+            if journey["status"] == "Archived":
+                return jsonify({"error": f"Journey {journey['trip_id']} is Archived and cannot be completed."}), 409
+
+            ts = _now_str()
+            conn.execute(
+                "UPDATE journeys SET status = 'Completed', completed_at = ?, completed_by = ? WHERE id = ?",
+                (ts, actor_name, journey_id),
+            )
+            log_system_audit(
+                conn,
+                actor_username=actor_name,
+                actor_role=actor_role,
+                category="JOURNEY",
+                action_type="JOURNEY_COMPLETED",
+                target_entity=journey["trip_id"],
+                details={"journey_id": journey_id, "completed_at": ts},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return jsonify(
+            {
+                "message": f"Journey {journey['trip_id']} marked as Completed. Passenger manifest and tickets preserved.",
+                "journey_id": journey_id,
+                "trip_id": journey["trip_id"],
+                "status": "Completed",
+                "completed_at": ts,
+            }
+        )
+
+    @app.route("/api/sync/push", methods=["POST"])
+    @staff_required
+    def api_sync_push():
+        """
+        Safely synchronize locally queued operations when connectivity returns,
+        deduplicating by client_op_id so duplicate records are never created.
+        """
+        payload = request.get_json(silent=True) or {}
+        items = payload.get("operations")
+        if not isinstance(items, list):
+            return jsonify({"error": "Expected 'operations' list."}), 400
+
+        results: List[Dict[str, Any]] = []
+        conn = db()
+        try:
+            for item in items:
+                op_id = str(item.get("client_op_id") or "").strip()[:80]
+                op_type = str(item.get("entity_type") or "").strip()
+                op_data = item.get("payload") or {}
+                if not op_id or not op_type:
+                    results.append({"client_op_id": op_id, "status": "Failed", "error": "Missing client_op_id or entity_type"})
+                    continue
+
+                already = conn.execute(
+                    "SELECT status, result_ref FROM sync_queue WHERE client_op_id = ?", (op_id,)
+                ).fetchone()
+                if already:
+                    results.append(
+                        {
+                            "client_op_id": op_id,
+                            "status": "Duplicate Skipped",
+                            "result_ref": already["result_ref"],
+                        }
+                    )
+                    continue
+
+                ts = _now_str()
+                try:
+                    if op_type == "update_alighting":
+                        jp_id = int(op_data.get("journey_passenger_id"))
+                        target_status = op_data.get("alighting_status", "Alighted")
+                        if target_status not in {"Onboard", "Alighted"}:
+                            raise ValueError("Invalid alighting status")
+                        alighting_time = ts if target_status == "Alighted" else None
+                        cur = conn.execute(
+                            "UPDATE journey_passengers SET alighting_status = ?, alighting_time = ? WHERE id = ?",
+                            (target_status, alighting_time, jp_id),
+                        )
+                        if cur.rowcount == 0:
+                            raise ValueError(f"Boarding record {jp_id} not found")
+                        ref = f"JP-{jp_id}:{target_status}"
+                    elif op_type == "issue_ticket":
+                        ref_id = (op_data.get("reference_id") or "").strip().upper()
+                        bus_id = int(op_data.get("bus_id"))
+                        route_id = int(op_data.get("route_id"))
+                        pax_count = int(op_data.get("passenger_count", 1))
+                        boarding = (op_data.get("boarding_point") or "").strip()
+                        destination = (op_data.get("destination") or "").strip()
+                        cat_code = _normalize_passenger_category(op_data.get("passenger_category")) or "GENERAL"
+
+                        passenger = conn.execute(
+                            "SELECT id, reference_id FROM passengers WHERE reference_id = ?", (ref_id,)
+                        ).fetchone()
+                        bus = conn.execute("SELECT * FROM buses WHERE id = ?", (bus_id,)).fetchone()
+                        route = conn.execute("SELECT * FROM routes WHERE id = ?", (route_id,)).fetchone()
+                        if not passenger or not bus or not route:
+                            raise ValueError("Passenger, bus, or route not found for offline ticket sync")
+
+                        stops = json.loads(route["stops_json"])
+                        unit_fare, err = _compute_fare(stops, route["base_fare"], route["per_stop_fare"], boarding, destination)
+                        if err:
+                            raise ValueError(err)
+
+                        fare_info = _calculate_category_fare(conn, cat_code, unit_fare, pax_count)
+                        active_journey = conn.execute(
+                            "SELECT id FROM journeys WHERE bus_id = ? AND route_id = ? AND status = 'Active' ORDER BY id DESC LIMIT 1",
+                            (bus_id, route_id),
+                        ).fetchone()
+                        if active_journey:
+                            journey_id = active_journey["id"]
+                        else:
+                            trip_id = generate_trip_id(conn, bus["bus_number"])
+                            jcur = conn.execute(
+                                "INSERT INTO journeys (trip_id, bus_id, route_id, status, started_at) VALUES (?, ?, ?, 'Active', ?)",
+                                (trip_id, bus_id, route_id, ts),
+                            )
+                            journey_id = jcur.lastrowid
+
+                        ticket_id = generate_ticket_id(conn)
+                        tcur = conn.execute(
+                            """
+                            INSERT INTO tickets (
+                                ticket_id, journey_id, passenger_id, reference_id, bus_number,
+                                route_name, boarding_point, destination, passenger_count, unit_fare, total_fare,
+                                scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, escort_applied,
+                                issued_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            """,
+                            (
+                                ticket_id,
+                                journey_id,
+                                passenger["id"],
+                                passenger["reference_id"],
+                                bus["bus_number"],
+                                route["route_name"],
+                                boarding,
+                                destination,
+                                pax_count,
+                                unit_fare,
+                                fare_info["final_payable_amount"],
+                                fare_info["passenger_category"],
+                                fare_info["passenger_category_label"],
+                                fare_info["normal_fare"],
+                                fare_info["concession_amount"],
+                                fare_info["final_payable_amount"],
+                                ts,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO journey_passengers (
+                                journey_id, ticket_id, passenger_id, boarding_point, destination,
+                                passenger_count, boarding_confirmed, boarding_time, alighting_status,
+                                scheme_code, scheme_name, normal_fare, concession_amount, final_payable_amount, escort_applied
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'Onboard', ?, ?, ?, ?, ?, 0)
+                            """,
+                            (
+                                journey_id,
+                                tcur.lastrowid,
+                                passenger["id"],
+                                boarding,
+                                destination,
+                                pax_count,
+                                ts,
+                                fare_info["passenger_category"],
+                                fare_info["passenger_category_label"],
+                                fare_info["normal_fare"],
+                                fare_info["concession_amount"],
+                                fare_info["final_payable_amount"],
+                            ),
+                        )
+                        ref = ticket_id
+                    else:
+                        raise ValueError(f"Unsupported sync entity_type: {op_type}")
+
+                    conn.execute(
+                        """
+                        INSERT INTO sync_queue (client_op_id, entity_type, payload_json, status, result_ref, created_at, synced_at)
+                        VALUES (?, ?, ?, 'Synced', ?, ?, ?)
+                        """,
+                        (op_id, op_type, json.dumps(op_data), ref, ts, ts),
+                    )
+                    conn.commit()
+                    results.append({"client_op_id": op_id, "status": "Synced", "result_ref": ref})
+                except Exception as exc:
+                    conn.rollback()
+                    results.append({"client_op_id": op_id, "status": "Failed", "error": str(exc)})
+        finally:
+            conn.close()
+
+        return jsonify({"results": results})
+
     # ------------------------------------------------------------------
     # Section 3 API: Protected Emergency Admin Dashboard
     # ------------------------------------------------------------------
@@ -1030,6 +1426,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         bus_number = (request.args.get("bus_number") or "").strip().upper()
         trip_id = (request.args.get("trip_id") or "").strip().upper()
         reference_id = (request.args.get("reference_id") or "").strip().upper()
+        journey_date = (request.args.get("journey_date") or "").strip()
+        status_filter = (request.args.get("status") or "ALL").strip()
 
         conn = db()
         try:
@@ -1042,6 +1440,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             if trip_id:
                 where_clauses.append("UPPER(j.trip_id) LIKE ?")
                 params.append(f"%{trip_id}%")
+            if journey_date:
+                where_clauses.append("substr(j.started_at, 1, 10) = ?")
+                params.append(journey_date)
+            if status_filter and status_filter != "ALL":
+                where_clauses.append("j.status = ?")
+                params.append(status_filter)
             if reference_id:
                 where_clauses.append(
                     """
@@ -1063,25 +1467,50 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     j.status AS journey_status,
                     j.started_at,
                     j.completed_at,
+                    j.completed_by,
+                    j.archived_at,
+                    j.archived_by,
+                    j.legal_hold,
                     b.bus_number,
                     b.bus_type,
+                    b.service_category,
                     r.route_code,
                     r.route_name,
                     r.origin,
-                    r.destination AS route_destination
+                    r.destination AS route_destination,
+                    d.driver_code,
+                    d.full_name AS driver_name,
+                    d.contact_mobile AS driver_mobile,
+                    c.username AS conductor_username,
+                    c.full_name AS conductor_name,
+                    c.contact_mobile AS conductor_mobile
                 FROM journeys j
                 JOIN buses b ON j.bus_id = b.id
                 JOIN routes r ON j.route_id = r.id
+                LEFT JOIN drivers d ON j.driver_id = d.id
+                LEFT JOIN conductors c ON j.conductor_id = c.id
             """
             if where_clauses:
                 base_query += " WHERE " + " AND ".join(where_clauses)
-            base_query += " ORDER BY j.started_at DESC LIMIT 20"
+            base_query += " ORDER BY j.started_at DESC LIMIT 30"
 
             journey_rows = conn.execute(base_query, params).fetchall()
             journeys_result = []
 
             for j in journey_rows:
                 j_dict = dict(j)
+                active_incidents = [
+                    dict(inc)
+                    for inc in conn.execute(
+                        "SELECT id, incident_code, incident_type, severity, status, legal_hold FROM emergency_incidents WHERE journey_id = ? ORDER BY id DESC",
+                        (j["journey_id"],),
+                    ).fetchall()
+                ]
+                j_dict["incidents"] = active_incidents
+                j_dict["has_active_hold"] = bool(j["legal_hold"]) or any(
+                    inc["status"] in {"Open", "Investigating"} or inc["legal_hold"] for inc in active_incidents
+                )
+
                 p_query = """
                     SELECT
                         jp.id AS journey_passenger_id,
@@ -1487,6 +1916,635 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         finally:
             conn.close()
         return jsonify({"logs": rows})
+
+    # ------------------------------------------------------------------
+    # Admin Dashboard Overview, Centralized DB Status & Audit Logs
+    # ------------------------------------------------------------------
+
+    @app.route("/api/admin/dashboard-overview", methods=["GET"])
+    @admin_required
+    def api_admin_dashboard_overview():
+        conn = db()
+        try:
+            kpis = {
+                "total_passengers": conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0],
+                "active_journeys": conn.execute("SELECT COUNT(*) FROM journeys WHERE status = 'Active'").fetchone()[0],
+                "completed_journeys": conn.execute("SELECT COUNT(*) FROM journeys WHERE status = 'Completed'").fetchone()[0],
+                "archived_journeys": conn.execute("SELECT COUNT(*) FROM journeys WHERE status = 'Archived'").fetchone()[0],
+                "total_tickets": conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0],
+                "open_incidents": conn.execute("SELECT COUNT(*) FROM emergency_incidents WHERE status IN ('Open', 'Investigating')").fetchone()[0],
+            }
+            latest_backup_row = conn.execute(
+                "SELECT * FROM backup_logs WHERE status = 'Completed' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            latest_backup = None
+            if latest_backup_row:
+                latest_backup = dict(latest_backup_row)
+                latest_backup["file_available"] = os.path.exists(latest_backup["file_path"])
+                latest_backup["record_counts"] = json.loads(latest_backup.get("record_counts_json") or "{}")
+
+            settings = {
+                r["setting_key"]: r["setting_value"]
+                for r in conn.execute("SELECT setting_key, setting_value FROM system_settings").fetchall()
+            }
+            recent_incidents = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM emergency_incidents ORDER BY id DESC LIMIT 10").fetchall()
+            ]
+            recent_activities = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM system_audit_logs WHERE category IN ('JOURNEY', 'RETENTION', 'BACKUP', 'RECOVERY', 'INCIDENT') ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+        db_health = check_db_health(app.config["DATABASE_PATH"])
+        return jsonify(
+            {
+                "kpis": kpis,
+                "db_status": db_health,
+                "latest_backup": latest_backup,
+                "retention_settings": settings,
+                "recent_incidents": recent_incidents,
+                "recent_activities": recent_activities,
+            }
+        )
+
+    @app.route("/api/admin/db-status", methods=["GET"])
+    @admin_required
+    def api_admin_db_status():
+        health = check_db_health(app.config["DATABASE_PATH"])
+        conn = db()
+        try:
+            sync_logs = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM sync_queue ORDER BY id DESC LIMIT 20").fetchall()
+            ]
+        finally:
+            conn.close()
+        return jsonify({"db_status": health, "sync_logs": sync_logs})
+
+    @app.route("/api/admin/system-audit-logs", methods=["GET"])
+    @admin_required
+    def api_admin_system_audit_logs():
+        category = (request.args.get("category") or "ALL").strip().upper()
+        conn = db()
+        try:
+            query = "SELECT * FROM system_audit_logs"
+            params: List[Any] = []
+            if category and category != "ALL":
+                query += " WHERE category = ?"
+                params.append(category)
+            query += " ORDER BY id DESC LIMIT 60"
+            rows = [dict(r) for r in conn.execute(query, params).fetchall()]
+        finally:
+            conn.close()
+        return jsonify({"logs": rows})
+
+    # ------------------------------------------------------------------
+    # Emergency Backup & Recovery APIs (@admin_required)
+    # ------------------------------------------------------------------
+
+    @app.route("/api/admin/backups", methods=["GET"])
+    @admin_required
+    def api_admin_get_backups():
+        conn = db()
+        try:
+            rows = conn.execute("SELECT * FROM backup_logs ORDER BY id DESC LIMIT 30").fetchall()
+            backups = []
+            for r in rows:
+                item = dict(r)
+                item["file_available"] = item["status"] == "Completed" and os.path.exists(item["file_path"])
+                item["record_counts"] = json.loads(item.get("record_counts_json") or "{}")
+                backups.append(item)
+            latest_ok = next((b for b in backups if b["status"] == "Completed" and b["file_available"]), None)
+            settings = {
+                r["setting_key"]: r["setting_value"]
+                for r in conn.execute("SELECT setting_key, setting_value FROM system_settings").fetchall()
+            }
+        finally:
+            conn.close()
+        return jsonify(
+            {
+                "backups": backups,
+                "latest_backup": latest_ok,
+                "backup_available": latest_ok is not None,
+                "storage_location": get_backup_dir(app.config["DATABASE_PATH"]),
+                "auto_backup_enabled": settings.get("auto_backup_enabled", "1") == "1",
+                "auto_backup_interval_minutes": int(settings.get("auto_backup_interval_minutes", "60") or "60"),
+            }
+        )
+
+    @app.route("/api/admin/backups/create", methods=["POST"])
+    @admin_required
+    def api_admin_create_backup():
+        payload = request.get_json(silent=True) or {}
+        notes = (payload.get("notes") or "Manual Emergency Backup by Admin").strip()[:200]
+        actor = session.get("admin_username", "admin")
+        try:
+            bkp = create_database_backup(
+                db_path=app.config["DATABASE_PATH"],
+                backup_type="Manual",
+                created_by=actor,
+                notes=notes,
+            )
+            return jsonify({"message": f"Manual backup created and verified: {bkp['filename']}", "backup": bkp}), 201
+        except Exception as exc:
+            return jsonify({"error": f"Backup failed: {exc}"}), 500
+
+    @app.route("/api/admin/backups/run-scheduled", methods=["POST"])
+    @admin_required
+    def api_admin_run_scheduled_backup():
+        payload = request.get_json(silent=True) or {}
+        force = bool(payload.get("force", True))
+        try:
+            bkp = _run_scheduled_backup_if_due(force=force)
+            if not bkp:
+                return jsonify({"message": "Scheduled backup is not due yet based on configured interval."}), 200
+            return jsonify({"message": f"Scheduled backup completed: {bkp['filename']}", "backup": bkp}), 201
+        except Exception as exc:
+            return jsonify({"error": f"Scheduled backup failed: {exc}"}), 500
+
+    @app.route("/api/admin/backups/<int:backup_id>/restore", methods=["POST"])
+    @admin_required
+    def api_admin_restore_backup(backup_id: int):
+        payload = request.get_json(silent=True) or {}
+        if not payload.get("confirm", False):
+            return jsonify({"error": "Explicit confirmation is required before restoring a backup."}), 400
+        restore_mode = (payload.get("restore_mode") or "merge").strip().lower()
+        confirm_overwrite = bool(payload.get("confirm_overwrite", False))
+        actor = session.get("admin_username", "admin")
+        try:
+            result = restore_database_backup(
+                db_path=app.config["DATABASE_PATH"],
+                backup_id=backup_id,
+                actor_username=actor,
+                restore_mode=restore_mode,
+                confirm_overwrite=confirm_overwrite,
+            )
+            return jsonify(result), 200
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"error": f"Restore failed: {exc}"}), 500
+
+    # ------------------------------------------------------------------
+    # Journey Lifecycle, Archiving & Data Retention APIs (@admin_required)
+    # ------------------------------------------------------------------
+
+    @app.route("/api/admin/journeys", methods=["GET"])
+    @admin_required
+    def api_admin_list_journeys():
+        status_filter = (request.args.get("status") or "ALL").strip()
+        bus_number = (request.args.get("bus_number") or "").strip().upper()
+        trip_id = (request.args.get("trip_id") or "").strip().upper()
+        journey_date = (request.args.get("journey_date") or "").strip()
+        reference_id = (request.args.get("reference_id") or "").strip().upper()
+
+        conn = db()
+        try:
+            where_clauses: List[str] = []
+            params: List[Any] = []
+            if status_filter and status_filter != "ALL":
+                where_clauses.append("j.status = ?")
+                params.append(status_filter)
+            if bus_number:
+                where_clauses.append("UPPER(b.bus_number) LIKE ?")
+                params.append(f"%{bus_number}%")
+            if trip_id:
+                where_clauses.append("UPPER(j.trip_id) LIKE ?")
+                params.append(f"%{trip_id}%")
+            if journey_date:
+                where_clauses.append("substr(j.started_at, 1, 10) = ?")
+                params.append(journey_date)
+            if reference_id:
+                where_clauses.append(
+                    """
+                    EXISTS (
+                        SELECT 1 FROM journey_passengers jp_s
+                        JOIN passengers p_s ON jp_s.passenger_id = p_s.id
+                        WHERE jp_s.journey_id = j.id AND UPPER(p_s.reference_id) LIKE ?
+                    )
+                    """
+                )
+                params.append(f"%{reference_id}%")
+
+            query = """
+                SELECT
+                    j.id AS journey_id,
+                    j.trip_id,
+                    j.status,
+                    j.started_at,
+                    j.completed_at,
+                    j.completed_by,
+                    j.archived_at,
+                    j.archived_by,
+                    j.restored_at,
+                    j.restored_by,
+                    j.legal_hold,
+                    b.bus_number,
+                    b.service_category,
+                    r.route_code,
+                    r.route_name,
+                    d.driver_code,
+                    d.full_name AS driver_name,
+                    c.username AS conductor_username,
+                    c.full_name AS conductor_name,
+                    COALESCE((SELECT COUNT(*) FROM journey_passengers jp WHERE jp.journey_id = j.id), 0) AS ticket_count,
+                    COALESCE((SELECT SUM(jp.passenger_count) FROM journey_passengers jp WHERE jp.journey_id = j.id), 0) AS total_passengers,
+                    COALESCE((SELECT COUNT(*) FROM emergency_incidents ei WHERE ei.journey_id = j.id AND (ei.status IN ('Open', 'Investigating') OR ei.legal_hold = 1)), 0) AS active_hold_count
+                FROM journeys j
+                JOIN buses b ON j.bus_id = b.id
+                JOIN routes r ON j.route_id = r.id
+                LEFT JOIN drivers d ON j.driver_id = d.id
+                LEFT JOIN conductors c ON j.conductor_id = c.id
+            """
+            if where_clauses:
+                query += " WHERE " + " AND ".join(where_clauses)
+            query += " ORDER BY j.started_at DESC, j.id DESC LIMIT 60"
+
+            rows = []
+            for r in conn.execute(query, params).fetchall():
+                item = dict(r)
+                item["has_active_hold"] = bool(item["legal_hold"]) or item["active_hold_count"] > 0
+                rows.append(item)
+        finally:
+            conn.close()
+
+        return jsonify({"journeys": rows})
+
+    @app.route("/api/admin/journeys/<int:journey_id>/archive", methods=["POST"])
+    @admin_required
+    def api_admin_archive_journey(journey_id: int):
+        payload = request.get_json(silent=True) or {}
+        if not payload.get("confirm", False):
+            return jsonify({"error": "Confirmation is required before archiving a journey."}), 400
+
+        actor = session.get("admin_username", "admin")
+        conn = db()
+        try:
+            j = conn.execute("SELECT id, trip_id, status FROM journeys WHERE id = ?", (journey_id,)).fetchone()
+            if not j:
+                return jsonify({"error": "Journey not found."}), 404
+            if j["status"] == "Active":
+                return jsonify({"error": f"Active journey {j['trip_id']} must be Completed before archiving."}), 409
+            if j["status"] == "Archived":
+                return jsonify({"error": f"Journey {j['trip_id']} is already Archived."}), 409
+
+            ts = _now_str()
+            conn.execute(
+                "UPDATE journeys SET status = 'Archived', archived_at = ?, archived_by = ? WHERE id = ?",
+                (ts, actor, journey_id),
+            )
+            log_system_audit(
+                conn,
+                actor_username=actor,
+                actor_role="admin",
+                category="RETENTION",
+                action_type="JOURNEY_ARCHIVED",
+                target_entity=j["trip_id"],
+                details={"journey_id": journey_id, "archived_at": ts},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return jsonify(
+            {
+                "message": f"Journey {j['trip_id']} archived. All passenger Reference IDs and tickets remain intact.",
+                "journey_id": journey_id,
+                "status": "Archived",
+                "archived_at": ts,
+            }
+        )
+
+    @app.route("/api/admin/journeys/<int:journey_id>/restore", methods=["POST"])
+    @admin_required
+    def api_admin_restore_journey(journey_id: int):
+        payload = request.get_json(silent=True) or {}
+        if not payload.get("confirm", False):
+            return jsonify({"error": "Confirmation is required to restore an archived journey."}), 400
+
+        actor = session.get("admin_username", "admin")
+        conn = db()
+        try:
+            j = conn.execute("SELECT id, trip_id, status FROM journeys WHERE id = ?", (journey_id,)).fetchone()
+            if not j:
+                return jsonify({"error": "Journey not found."}), 404
+            if j["status"] != "Archived":
+                return jsonify({"error": f"Only Archived journeys can be restored (current status: {j['status']})."}), 409
+
+            ts = _now_str()
+            conn.execute(
+                "UPDATE journeys SET status = 'Completed', restored_at = ?, restored_by = ? WHERE id = ?",
+                (ts, actor, journey_id),
+            )
+            log_system_audit(
+                conn,
+                actor_username=actor,
+                actor_role="admin",
+                category="RETENTION",
+                action_type="JOURNEY_RESTORED",
+                target_entity=j["trip_id"],
+                details={"journey_id": journey_id, "restored_at": ts},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return jsonify(
+            {
+                "message": f"Archived journey {j['trip_id']} restored to Completed Journeys.",
+                "journey_id": journey_id,
+                "status": "Completed",
+                "restored_at": ts,
+            }
+        )
+
+    @app.route("/api/admin/journeys/<int:journey_id>/delete-permanent", methods=["POST"])
+    @admin_required
+    def api_admin_permanent_delete_journey(journey_id: int):
+        """
+        Permanently delete an Archived journey ONLY after checking for active emergency incidents/legal holds,
+        requiring explicit Admin approval, logging audit history, and NEVER deleting passenger profiles.
+        """
+        payload = request.get_json(silent=True) or {}
+        if not payload.get("confirm_permanent_delete", False):
+            return jsonify({"error": "Explicit Admin approval (confirm_permanent_delete) is required."}), 400
+        reason = (payload.get("reason") or "").strip()[:200]
+        if len(reason) < 5:
+            return jsonify({"error": "Provide an audit reason (at least 5 characters) for permanent deletion."}), 400
+
+        actor = session.get("admin_username", "admin")
+        conn = db()
+        try:
+            j = conn.execute(
+                "SELECT id, trip_id, status, legal_hold FROM journeys WHERE id = ?", (journey_id,)
+            ).fetchone()
+            if not j:
+                return jsonify({"error": "Journey not found."}), 404
+            if j["status"] != "Archived":
+                return jsonify({"error": "Only Archived journeys can be considered for retention cleanup."}), 409
+
+            hold_incidents = conn.execute(
+                """
+                SELECT incident_code, status, legal_hold
+                FROM emergency_incidents
+                WHERE journey_id = ? AND (status IN ('Open', 'Investigating') OR legal_hold = 1)
+                """,
+                (journey_id,),
+            ).fetchall()
+            if j["legal_hold"] or hold_incidents:
+                codes = ", ".join(r["incident_code"] for r in hold_incidents) or "Journey Legal Hold"
+                return jsonify(
+                    {
+                        "error": (
+                            f"Deletion blocked: Journey {j['trip_id']} is protected under an active emergency "
+                            f"incident / legal hold ({codes})."
+                        )
+                    }
+                ), 409
+
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("DELETE FROM notification_logs WHERE journey_id = ?", (journey_id,))
+            conn.execute("DELETE FROM journey_passengers WHERE journey_id = ?", (journey_id,))
+            conn.execute("DELETE FROM tickets WHERE journey_id = ?", (journey_id,))
+            conn.execute("UPDATE emergency_incidents SET journey_id = NULL WHERE journey_id = ?", (journey_id,))
+            conn.execute("DELETE FROM journeys WHERE id = ?", (journey_id,))
+            log_system_audit(
+                conn,
+                actor_username=actor,
+                actor_role="admin",
+                category="RETENTION",
+                action_type="PERMANENT_DELETION_APPROVED",
+                target_entity=j["trip_id"],
+                details={"journey_id": journey_id, "reason": reason, "passengers_preserved": True},
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        return jsonify(
+            {
+                "message": (
+                    f"Archived journey {j['trip_id']} permanently deleted under retention approval. "
+                    "Permanent passenger profiles and Reference IDs remain preserved."
+                ),
+                "deleted_trip_id": j["trip_id"],
+            }
+        )
+
+    @app.route("/api/admin/retention", methods=["GET", "POST"])
+    @admin_required
+    def api_admin_retention_settings():
+        conn = db()
+        try:
+            if request.method == "GET":
+                settings = {
+                    r["setting_key"]: r["setting_value"]
+                    for r in conn.execute("SELECT setting_key, setting_value FROM system_settings").fetchall()
+                }
+                return jsonify({"settings": settings})
+
+            payload = request.get_json(silent=True) or {}
+            try:
+                comp_days = int(payload.get("completed_retention_days", 90))
+                arch_days = int(payload.get("archived_retention_days", 365))
+                auto_interval = int(payload.get("auto_backup_interval_minutes", 60))
+            except (TypeError, ValueError):
+                return jsonify({"error": "Retention days and backup interval must be whole numbers."}), 400
+
+            if not (1 <= comp_days <= 3650 and 1 <= arch_days <= 3650):
+                return jsonify({"error": "Retention periods must be between 1 and 3650 days."}), 400
+            if not (5 <= auto_interval <= 1440):
+                return jsonify({"error": "Auto-backup interval must be between 5 and 1440 minutes."}), 400
+
+            auto_enabled = "1" if payload.get("auto_backup_enabled", True) else "0"
+            actor = session.get("admin_username", "admin")
+            ts = _now_str()
+            updates = {
+                "completed_retention_days": str(comp_days),
+                "archived_retention_days": str(arch_days),
+                "auto_backup_enabled": auto_enabled,
+                "auto_backup_interval_minutes": str(auto_interval),
+            }
+            for k, v in updates.items():
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO system_settings (setting_key, setting_value, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (k, v, actor, ts),
+                )
+            log_system_audit(
+                conn,
+                actor_username=actor,
+                actor_role="admin",
+                category="RETENTION",
+                action_type="RETENTION_SETTING_CHANGED",
+                target_entity="system_settings",
+                details=updates,
+            )
+            conn.commit()
+            return jsonify({"message": "Retention and auto-backup settings saved.", "settings": updates})
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Emergency Incidents Management APIs (@admin_required)
+    # ------------------------------------------------------------------
+
+    @app.route("/api/admin/incidents", methods=["GET", "POST"])
+    @admin_required
+    def api_admin_incidents():
+        conn = db()
+        try:
+            if request.method == "GET":
+                rows = [
+                    dict(r)
+                    for r in conn.execute("SELECT * FROM emergency_incidents ORDER BY id DESC LIMIT 40").fetchall()
+                ]
+                return jsonify({"incidents": rows})
+
+            payload = request.get_json(silent=True) or {}
+            trip_id = (payload.get("trip_id") or "").strip().upper()
+            bus_number = (payload.get("bus_number") or "").strip().upper()
+            incident_type = (payload.get("incident_type") or "").strip()[:80]
+            severity = (payload.get("severity") or "High").strip()
+            description = (payload.get("description") or "").strip()[:300]
+            legal_hold = 1 if payload.get("legal_hold", True) else 0
+
+            if not incident_type or not description:
+                return jsonify({"error": "Incident type and description are required."}), 400
+            if severity not in {"Low", "Medium", "High", "Critical"}:
+                return jsonify({"error": "Invalid severity."}), 400
+
+            journey_id = None
+            bus_id = None
+            if trip_id:
+                jrow = conn.execute(
+                    """
+                    SELECT j.id, j.bus_id, b.bus_number
+                    FROM journeys j
+                    JOIN buses b ON j.bus_id = b.id
+                    WHERE UPPER(j.trip_id) = ?
+                    """,
+                    (trip_id,),
+                ).fetchone()
+                if not jrow:
+                    return jsonify({"error": f"Trip ID {trip_id} not found."}), 404
+                journey_id = jrow["id"]
+                bus_id = jrow["bus_id"]
+                bus_number = jrow["bus_number"]
+            elif bus_number:
+                brow = conn.execute(
+                    "SELECT id, bus_number FROM buses WHERE UPPER(bus_number) = ?", (bus_number,)
+                ).fetchone()
+                if brow:
+                    bus_id = brow["id"]
+                    bus_number = brow["bus_number"]
+
+            inc_count = conn.execute("SELECT COUNT(*) FROM emergency_incidents").fetchone()[0]
+            inc_code = f"INC-{datetime.now().strftime('%Y%m%d')}-{inc_count + 1:03d}"
+            ts = _now_str()
+            actor = session.get("admin_username", "admin")
+
+            cur = conn.execute(
+                """
+                INSERT INTO emergency_incidents (
+                    incident_code, journey_id, bus_id, trip_id, bus_number,
+                    incident_type, severity, description, status, legal_hold,
+                    reported_by, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?, ?, ?, ?)
+                """,
+                (
+                    inc_code,
+                    journey_id,
+                    bus_id,
+                    trip_id or None,
+                    bus_number or None,
+                    incident_type,
+                    severity,
+                    description,
+                    legal_hold,
+                    actor,
+                    ts,
+                    ts,
+                ),
+            )
+            if journey_id and legal_hold:
+                conn.execute("UPDATE journeys SET legal_hold = 1 WHERE id = ?", (journey_id,))
+            log_system_audit(
+                conn,
+                actor_username=actor,
+                actor_role="admin",
+                category="INCIDENT",
+                action_type="INCIDENT_REPORTED",
+                target_entity=inc_code,
+                details={"trip_id": trip_id, "severity": severity, "legal_hold": bool(legal_hold)},
+            )
+            conn.commit()
+            return jsonify(
+                {
+                    "message": f"Emergency incident {inc_code} recorded.",
+                    "incident": {"id": cur.lastrowid, "incident_code": inc_code, "status": "Open", "legal_hold": legal_hold},
+                }
+            ), 201
+        finally:
+            conn.close()
+
+    @app.route("/api/admin/incidents/<int:incident_id>/status", methods=["POST"])
+    @admin_required
+    def api_admin_update_incident(incident_id: int):
+        payload = request.get_json(silent=True) or {}
+        new_status = payload.get("status")
+        if new_status not in {"Open", "Investigating", "Resolved"}:
+            return jsonify({"error": "Status must be Open, Investigating, or Resolved."}), 400
+        legal_hold = 1 if payload.get("legal_hold", new_status != "Resolved") else 0
+
+        conn = db()
+        try:
+            inc = conn.execute("SELECT * FROM emergency_incidents WHERE id = ?", (incident_id,)).fetchone()
+            if not inc:
+                return jsonify({"error": "Incident not found."}), 404
+            ts = _now_str()
+            resolved_at = ts if new_status == "Resolved" else None
+            conn.execute(
+                "UPDATE emergency_incidents SET status = ?, legal_hold = ?, updated_at = ?, resolved_at = ? WHERE id = ?",
+                (new_status, legal_hold, ts, resolved_at, incident_id),
+            )
+            if inc["journey_id"]:
+                remaining_holds = conn.execute(
+                    "SELECT COUNT(*) FROM emergency_incidents WHERE journey_id = ? AND (status IN ('Open', 'Investigating') OR legal_hold = 1)",
+                    (inc["journey_id"],),
+                ).fetchone()[0]
+                conn.execute(
+                    "UPDATE journeys SET legal_hold = ? WHERE id = ?",
+                    (1 if remaining_holds > 0 else 0, inc["journey_id"]),
+                )
+            actor = session.get("admin_username", "admin")
+            log_system_audit(
+                conn,
+                actor_username=actor,
+                actor_role="admin",
+                category="INCIDENT",
+                action_type="INCIDENT_STATUS_UPDATED",
+                target_entity=inc["incident_code"],
+                details={"status": new_status, "legal_hold": bool(legal_hold)},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return jsonify({"message": f"Incident {inc['incident_code']} updated to {new_status}."})
 
     return app
 

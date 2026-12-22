@@ -5,11 +5,13 @@ for SmartTransit - Passenger Safety and Emergency Management System.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from werkzeug.security import generate_password_hash
 
@@ -21,11 +23,24 @@ def get_db_path(db_path: Optional[str] = None) -> str:
     return db_path or os.environ.get("SMARTTRANSIT_DB") or DEFAULT_DB_PATH
 
 
+def get_backup_dir(db_path: Optional[str] = None) -> str:
+    """Resolve durable backup storage directory from env or next to the active database."""
+    env_dir = os.environ.get("SMARTTRANSIT_BACKUP_DIR")
+    if env_dir:
+        return os.path.abspath(env_dir)
+    resolved_db = get_db_path(db_path)
+    return os.path.join(os.path.dirname(os.path.abspath(resolved_db)), "backups")
+
+
 def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    """Return a SQLite connection with row factory and foreign keys enabled."""
-    conn = sqlite3.connect(get_db_path(db_path))
+    """Return a SQLite connection with row factory, timeout, WAL mode, and foreign keys enabled."""
+    conn = sqlite3.connect(get_db_path(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except sqlite3.DatabaseError:
+        pass
     return conn
 
 
@@ -53,6 +68,18 @@ def create_tables(conn: sqlite3.Connection) -> None:
             password_hash TEXT NOT NULL,
             full_name TEXT NOT NULL,
             assigned_bus TEXT NOT NULL DEFAULT 'ST-DEMO-1042',
+            contact_mobile TEXT NOT NULL DEFAULT '9000008001',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS drivers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            driver_code TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            license_ref TEXT NOT NULL,
+            contact_mobile TEXT NOT NULL,
+            assigned_bus TEXT NOT NULL DEFAULT 'ST-DEMO-1042',
+            status TEXT NOT NULL DEFAULT 'Active',
             created_at TEXT NOT NULL
         );
 
@@ -106,11 +133,21 @@ def create_tables(conn: sqlite3.Connection) -> None:
             trip_id TEXT NOT NULL UNIQUE,
             bus_id INTEGER NOT NULL,
             route_id INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active', 'Completed')),
+            driver_id INTEGER,
+            conductor_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active', 'Completed', 'Archived')),
             started_at TEXT NOT NULL,
             completed_at TEXT,
+            completed_by TEXT,
+            archived_at TEXT,
+            archived_by TEXT,
+            restored_at TEXT,
+            restored_by TEXT,
+            legal_hold INTEGER NOT NULL DEFAULT 0 CHECK(legal_hold IN (0, 1)),
             FOREIGN KEY (bus_id) REFERENCES buses(id),
-            FOREIGN KEY (route_id) REFERENCES routes(id)
+            FOREIGN KEY (route_id) REFERENCES routes(id),
+            FOREIGN KEY (driver_id) REFERENCES drivers(id),
+            FOREIGN KEY (conductor_id) REFERENCES conductors(id)
         );
 
         CREATE TABLE IF NOT EXISTS tickets (
@@ -226,6 +263,71 @@ def create_tables(conn: sqlite3.Connection) -> None:
             reason TEXT,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS emergency_incidents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            incident_code TEXT NOT NULL UNIQUE,
+            journey_id INTEGER,
+            bus_id INTEGER,
+            trip_id TEXT,
+            bus_number TEXT,
+            incident_type TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'High' CHECK(severity IN ('Low', 'Medium', 'High', 'Critical')),
+            description TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Open' CHECK(status IN ('Open', 'Investigating', 'Resolved')),
+            legal_hold INTEGER NOT NULL DEFAULT 1 CHECK(legal_hold IN (0, 1)),
+            reported_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            resolved_at TEXT,
+            FOREIGN KEY (journey_id) REFERENCES journeys(id),
+            FOREIGN KEY (bus_id) REFERENCES buses(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS backup_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            backup_type TEXT NOT NULL CHECK(backup_type IN ('Manual', 'Scheduled', 'Pre-Restore Safety')),
+            status TEXT NOT NULL CHECK(status IN ('Completed', 'Failed')),
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            sha256_checksum TEXT,
+            record_counts_json TEXT NOT NULL DEFAULT '{}',
+            storage_location TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            notes TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS system_settings (
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL,
+            updated_by TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS system_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_username TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            category TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            target_entity TEXT NOT NULL,
+            details TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_op_id TEXT NOT NULL UNIQUE,
+            entity_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Synced' CHECK(status IN ('Pending', 'Synced', 'Duplicate Skipped', 'Failed')),
+            result_ref TEXT,
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            synced_at TEXT
+        );
         """
     )
     _apply_additive_migrations(conn)
@@ -240,9 +342,73 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
     return False
 
 
+def _upgrade_journeys_table_if_needed(conn: sqlite3.Connection) -> None:
+    """Safely upgrade journeys table to support 'Archived' status and staff links without losing records."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='journeys'"
+    ).fetchone()
+    if not row or not row["sql"]:
+        return
+    if "'Archived'" in row["sql"]:
+        return
+
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE journeys_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trip_id TEXT NOT NULL UNIQUE,
+                bus_id INTEGER NOT NULL,
+                route_id INTEGER NOT NULL,
+                driver_id INTEGER,
+                conductor_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active', 'Completed', 'Archived')),
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                completed_by TEXT,
+                archived_at TEXT,
+                archived_by TEXT,
+                restored_at TEXT,
+                restored_by TEXT,
+                legal_hold INTEGER NOT NULL DEFAULT 0 CHECK(legal_hold IN (0, 1)),
+                FOREIGN KEY (bus_id) REFERENCES buses(id),
+                FOREIGN KEY (route_id) REFERENCES routes(id),
+                FOREIGN KEY (driver_id) REFERENCES drivers(id),
+                FOREIGN KEY (conductor_id) REFERENCES conductors(id)
+            );
+            INSERT INTO journeys_new (id, trip_id, bus_id, route_id, status, started_at, completed_at)
+            SELECT id, trip_id, bus_id, route_id, status, started_at, completed_at FROM journeys;
+            DROP TABLE journeys;
+            ALTER TABLE journeys_new RENAME TO journeys;
+            COMMIT;
+            """
+        )
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+
 def _apply_additive_migrations(conn: sqlite3.Connection) -> None:
     """Ensure existing databases receive new additive columns without altering existing records."""
+    _ensure_column(conn, "conductors", "contact_mobile", "TEXT NOT NULL DEFAULT '9000008001'")
     _ensure_column(conn, "buses", "service_category", "TEXT NOT NULL DEFAULT 'Express'")
+    _upgrade_journeys_table_if_needed(conn)
+    _ensure_column(conn, "journeys", "driver_id", "INTEGER")
+    _ensure_column(conn, "journeys", "conductor_id", "INTEGER")
+    _ensure_column(conn, "journeys", "completed_by", "TEXT")
+    _ensure_column(conn, "journeys", "archived_at", "TEXT")
+    _ensure_column(conn, "journeys", "archived_by", "TEXT")
+    _ensure_column(conn, "journeys", "restored_at", "TEXT")
+    _ensure_column(conn, "journeys", "restored_by", "TEXT")
+    _ensure_column(conn, "journeys", "legal_hold", "INTEGER NOT NULL DEFAULT 0")
 
     t_added = _ensure_column(conn, "tickets", "scheme_code", "TEXT NOT NULL DEFAULT 'NONE'")
     _ensure_column(conn, "tickets", "scheme_name", "TEXT NOT NULL DEFAULT 'Standard Fare'")
@@ -340,17 +506,34 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
     if conductor_count == 0:
         conn.execute(
             """
-            INSERT INTO conductors (username, password_hash, full_name, assigned_bus, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO conductors (username, password_hash, full_name, assigned_bus, contact_mobile, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 "conductor",
                 generate_password_hash("Conductor@2026"),
                 "Demo Bus Conductor",
                 "ST-DEMO-1042",
+                "9000008001",
                 _now_str(-300),
             ),
         )
+
+    driver_count = conn.execute("SELECT COUNT(*) FROM drivers").fetchone()[0]
+    if driver_count == 0:
+        demo_drivers = [
+            ("DRV-101", "Mahesh Babu (Demo)", "AP-DL-DEMO-101", "9000007001", "ST-DEMO-1042"),
+            ("DRV-102", "Suresh Reddy (Demo)", "AP-DL-DEMO-102", "9000007002", "ST-DEMO-2088"),
+            ("DRV-103", "Venkat Rao (Demo)", "AP-DL-DEMO-103", "9000007003", "ST-DEMO-3315"),
+        ]
+        for dcode, dname, dlic, dmob, dbus in demo_drivers:
+            conn.execute(
+                """
+                INSERT INTO drivers (driver_code, full_name, license_ref, contact_mobile, assigned_bus, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'Active', ?)
+                """,
+                (dcode, dname, dlic, dmob, dbus, _now_str(-300)),
+            )
 
     passenger_count = conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0]
     if passenger_count > 0:
@@ -882,17 +1065,548 @@ def seed_schemes_data(conn: sqlite3.Connection) -> None:
                 )
 
 
+def seed_centralized_defaults(conn: sqlite3.Connection) -> None:
+    """Idempotently populate drivers, journey staff links, retention defaults, and sample incident."""
+    ts = _now_str(-180)
+    if conn.execute("SELECT COUNT(*) FROM drivers").fetchone()[0] == 0:
+        demo_drivers = [
+            ("DRV-101", "Mahesh Babu (Demo)", "AP-DL-DEMO-101", "9000007001", "ST-DEMO-1042"),
+            ("DRV-102", "Suresh Reddy (Demo)", "AP-DL-DEMO-102", "9000007002", "ST-DEMO-2088"),
+            ("DRV-103", "Venkat Rao (Demo)", "AP-DL-DEMO-103", "9000007003", "ST-DEMO-3315"),
+        ]
+        for dcode, dname, dlic, dmob, dbus in demo_drivers:
+            conn.execute(
+                """
+                INSERT INTO drivers (driver_code, full_name, license_ref, contact_mobile, assigned_bus, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'Active', ?)
+                """,
+                (dcode, dname, dlic, dmob, dbus, ts),
+            )
+
+    # Link any unlinked journeys to matching driver & default conductor without overwriting existing assignments
+    default_conductor = conn.execute("SELECT id FROM conductors ORDER BY id ASC LIMIT 1").fetchone()
+    if default_conductor:
+        conn.execute(
+            "UPDATE journeys SET conductor_id = ? WHERE conductor_id IS NULL",
+            (default_conductor["id"],),
+        )
+    drivers = conn.execute("SELECT id, assigned_bus FROM drivers ORDER BY id ASC").fetchall()
+    if drivers:
+        bus_to_driver = {d["assigned_bus"]: d["id"] for d in drivers}
+        fallback_driver_id = drivers[0]["id"]
+        unlinked = conn.execute(
+            """
+            SELECT j.id, b.bus_number
+            FROM journeys j
+            JOIN buses b ON j.bus_id = b.id
+            WHERE j.driver_id IS NULL
+            """
+        ).fetchall()
+        for j in unlinked:
+            did = bus_to_driver.get(j["bus_number"], fallback_driver_id)
+            conn.execute("UPDATE journeys SET driver_id = ? WHERE id = ?", (did, j["id"]))
+
+    default_settings = {
+        "completed_retention_days": "90",
+        "archived_retention_days": "365",
+        "auto_backup_enabled": "1",
+        "auto_backup_interval_minutes": "60",
+        "last_auto_backup_at": "",
+    }
+    for key, val in default_settings.items():
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO system_settings (setting_key, setting_value, updated_by, updated_at)
+            VALUES (?, ?, 'system', ?)
+            """,
+            (key, val, ts),
+        )
+
+    if conn.execute("SELECT COUNT(*) FROM emergency_incidents").fetchone()[0] == 0:
+        j1 = conn.execute(
+            """
+            SELECT j.id, j.trip_id, b.id AS bus_id, b.bus_number
+            FROM journeys j
+            JOIN buses b ON j.bus_id = b.id
+            ORDER BY j.id ASC LIMIT 1
+            """
+        ).fetchone()
+        if j1:
+            conn.execute(
+                """
+                INSERT INTO emergency_incidents (
+                    incident_code, journey_id, bus_id, trip_id, bus_number,
+                    incident_type, severity, description, status, legal_hold,
+                    reported_by, created_at, updated_at, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Resolved', 0, 'admin', ?, ?, ?)
+                """,
+                (
+                    "INC-DEMO-001",
+                    j1["id"],
+                    j1["bus_id"],
+                    j1["trip_id"],
+                    j1["bus_number"],
+                    "Minor Delay Advisory (Demo)",
+                    "Low",
+                    "Seeded demo incident for Emergency Control Room verification (resolved, no legal hold).",
+                    _now_str(-45),
+                    _now_str(-30),
+                    _now_str(-30),
+                ),
+            )
+
+
+def log_system_audit(
+    conn: sqlite3.Connection,
+    actor_username: str,
+    actor_role: str,
+    category: str,
+    action_type: str,
+    target_entity: str,
+    details: Any = None,
+) -> None:
+    """Record an immutable audit entry for backup, recovery, journey lifecycle, retention, or incidents."""
+    detail_str = (
+        json.dumps(details)
+        if isinstance(details, (dict, list))
+        else (str(details) if details is not None else "")
+    )
+    conn.execute(
+        """
+        INSERT INTO system_audit_logs (
+            actor_username, actor_role, category, action_type, target_entity, details, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (actor_username, actor_role, category, action_type, target_entity, detail_str[:500], _now_str()),
+    )
+
+
+def _collect_record_counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    tables = [
+        "passengers",
+        "emergency_contacts",
+        "journeys",
+        "tickets",
+        "journey_passengers",
+        "admins",
+        "conductors",
+        "drivers",
+        "emergency_incidents",
+        "notification_logs",
+    ]
+    counts: Dict[str, int] = {}
+    for t in tables:
+        try:
+            counts[t] = int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+        except sqlite3.Error:
+            counts[t] = 0
+    return counts
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def create_database_backup(
+    db_path: Optional[str] = None,
+    backup_type: str = "Manual",
+    created_by: str = "admin",
+    notes: str = "",
+) -> Dict[str, Any]:
+    """
+    Create a verified SQLite online backup, verify integrity_check, compute SHA-256,
+    and log metadata only after the backup completes successfully.
+    """
+    resolved_db = get_db_path(db_path)
+    backup_dir = get_backup_dir(db_path)
+    os.makedirs(backup_dir, exist_ok=True)
+
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:18]
+    safe_type = backup_type.lower().replace(" ", "_").replace("-", "_")
+    filename = f"smarttransit_{safe_type}_{ts_tag}.db"
+    backup_path = os.path.join(backup_dir, filename)
+    ts_str = _now_str()
+
+    src_conn: Optional[sqlite3.Connection] = None
+    dst_conn: Optional[sqlite3.Connection] = None
+    verify_conn: Optional[sqlite3.Connection] = None
+    try:
+        src_conn = get_connection(resolved_db)
+        dst_conn = sqlite3.connect(backup_path, timeout=15.0)
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+        dst_conn.close()
+        dst_conn = None
+
+        verify_conn = sqlite3.connect(backup_path, timeout=15.0)
+        verify_conn.row_factory = sqlite3.Row
+        integrity = verify_conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        if integrity != "ok":
+            raise RuntimeError(f"Backup integrity check failed: {integrity}")
+        counts = _collect_record_counts(verify_conn)
+        verify_conn.close()
+        verify_conn = None
+
+        size_bytes = os.path.getsize(backup_path)
+        checksum = _file_sha256(backup_path)
+
+        cur = src_conn.execute(
+            """
+            INSERT INTO backup_logs (
+                filename, file_path, backup_type, status, size_bytes, sha256_checksum,
+                record_counts_json, storage_location, created_by, notes, created_at
+            )
+            VALUES (?, ?, ?, 'Completed', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                filename,
+                backup_path,
+                backup_type,
+                size_bytes,
+                checksum,
+                json.dumps(counts),
+                backup_dir,
+                created_by,
+                notes or f"{backup_type} SQLite online backup verified (integrity_check=ok)",
+                ts_str,
+            ),
+        )
+        backup_id = cur.lastrowid
+        if backup_type == "Scheduled":
+            src_conn.execute(
+                """
+                INSERT OR REPLACE INTO system_settings (setting_key, setting_value, updated_by, updated_at)
+                VALUES ('last_auto_backup_at', ?, ?, ?)
+                """,
+                (ts_str, created_by, ts_str),
+            )
+        log_system_audit(
+            src_conn,
+            actor_username=created_by,
+            actor_role="admin" if created_by != "scheduler" else "system",
+            category="BACKUP",
+            action_type="BACKUP_CREATED",
+            target_entity=filename,
+            details={"backup_type": backup_type, "size_bytes": size_bytes, "counts": counts},
+        )
+        src_conn.commit()
+        return {
+            "id": backup_id,
+            "filename": filename,
+            "file_path": backup_path,
+            "backup_type": backup_type,
+            "status": "Completed",
+            "size_bytes": size_bytes,
+            "sha256_checksum": checksum,
+            "record_counts": counts,
+            "storage_location": backup_dir,
+            "created_by": created_by,
+            "created_at": ts_str,
+        }
+    except Exception as exc:
+        if os.path.exists(backup_path):
+            try:
+                os.remove(backup_path)
+            except OSError:
+                pass
+        try:
+            err_conn = get_connection(resolved_db)
+            err_conn.execute(
+                """
+                INSERT INTO backup_logs (
+                    filename, file_path, backup_type, status, size_bytes,
+                    record_counts_json, storage_location, created_by, notes, created_at
+                )
+                VALUES (?, ?, ?, 'Failed', 0, '{}', ?, ?, ?, ?)
+                """,
+                (filename, backup_path, backup_type, backup_dir, created_by, str(exc)[:300], ts_str),
+            )
+            log_system_audit(
+                err_conn,
+                actor_username=created_by,
+                actor_role="admin",
+                category="BACKUP",
+                action_type="BACKUP_FAILED",
+                target_entity=filename,
+                details={"error": str(exc)[:300]},
+            )
+            err_conn.commit()
+            err_conn.close()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        for c in (verify_conn, dst_conn, src_conn):
+            if c is not None:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+
+
+def restore_database_backup(
+    db_path: Optional[str],
+    backup_id: int,
+    actor_username: str,
+    restore_mode: str = "merge",
+    confirm_overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Safely restore from a verified backup.
+    1. Always creates a Pre-Restore Safety backup of the current DB first.
+    2. Default 'merge' mode restores missing records without overwriting existing records.
+    3. 'snapshot' mode requires explicit confirm_overwrite=True and preserves the safety backup.
+    """
+    if restore_mode not in {"merge", "snapshot"}:
+        raise ValueError("Invalid restore_mode. Expected 'merge' or 'snapshot'.")
+    if restore_mode == "snapshot" and not confirm_overwrite:
+        raise ValueError("Snapshot restore requires explicit overwrite confirmation.")
+
+    resolved_db = get_db_path(db_path)
+    conn = get_connection(resolved_db)
+    try:
+        target = conn.execute(
+            "SELECT * FROM backup_logs WHERE id = ? AND status = 'Completed'", (backup_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not target:
+        raise FileNotFoundError("Backup record not found or not completed.")
+
+    target_path = target["file_path"]
+    if not os.path.exists(target_path):
+        raise FileNotFoundError(f"Backup file is missing on disk: {target['filename']}")
+
+    # Verify backup file integrity before creating safety backup or restoring
+    check_conn = sqlite3.connect(target_path, timeout=15.0)
+    try:
+        integrity = check_conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        if integrity != "ok":
+            raise RuntimeError(f"Target backup failed integrity check: {integrity}")
+    finally:
+        check_conn.close()
+
+    # Step 1: Protect current DB with a mandatory Pre-Restore Safety backup
+    safety_backup = create_database_backup(
+        db_path=db_path,
+        backup_type="Pre-Restore Safety",
+        created_by=actor_username,
+        notes=f"Automatic safety backup before {restore_mode} restore from {target['filename']}",
+    )
+
+    if restore_mode == "snapshot":
+        src_bkp = sqlite3.connect(target_path, timeout=15.0)
+        dst_live = get_connection(resolved_db)
+        try:
+            src_bkp.backup(dst_live)
+            dst_live.commit()
+        finally:
+            src_bkp.close()
+            dst_live.close()
+
+        # Re-apply migrations & preserve the safety backup metadata in the restored DB
+        live_conn = get_connection(resolved_db)
+        try:
+            create_tables(live_conn)
+            live_conn.execute(
+                """
+                INSERT INTO backup_logs (
+                    filename, file_path, backup_type, status, size_bytes, sha256_checksum,
+                    record_counts_json, storage_location, created_by, notes, created_at
+                )
+                VALUES (?, ?, ?, 'Completed', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    safety_backup["filename"],
+                    safety_backup["file_path"],
+                    safety_backup["backup_type"],
+                    safety_backup["size_bytes"],
+                    safety_backup["sha256_checksum"],
+                    json.dumps(safety_backup["record_counts"]),
+                    safety_backup["storage_location"],
+                    actor_username,
+                    f"Pre-Restore Safety backup preserved during snapshot restore from {target['filename']}",
+                    safety_backup["created_at"],
+                ),
+            )
+            log_system_audit(
+                live_conn,
+                actor_username=actor_username,
+                actor_role="admin",
+                category="RECOVERY",
+                action_type="DATABASE_SNAPSHOT_RESTORE",
+                target_entity=target["filename"],
+                details={"safety_backup": safety_backup["filename"]},
+            )
+            live_conn.commit()
+        finally:
+            live_conn.close()
+
+        return {
+            "restore_mode": "snapshot",
+            "restored_from": target["filename"],
+            "safety_backup": safety_backup["filename"],
+            "inserted_counts": safety_backup["record_counts"],
+            "message": (
+                f"Snapshot restored from {target['filename']}. "
+                f"Previous database was protected in safety backup {safety_backup['filename']}."
+            ),
+        }
+
+    # Safe Non-Overwriting Merge Restore: insert missing records without overwriting existing rows
+    live_conn = get_connection(resolved_db)
+    bkp_conn = sqlite3.connect(target_path, timeout=15.0)
+    bkp_conn.row_factory = sqlite3.Row
+    inserted_counts: Dict[str, int] = {}
+    skipped_existing_counts: Dict[str, int] = {}
+
+    merge_tables = [
+        "admins",
+        "conductors",
+        "drivers",
+        "passengers",
+        "emergency_contacts",
+        "buses",
+        "routes",
+        "travel_schemes",
+        "journeys",
+        "tickets",
+        "journey_passengers",
+        "notification_logs",
+        "emergency_incidents",
+        "system_settings",
+    ]
+    try:
+        live_conn.execute("BEGIN IMMEDIATE;")
+        for tbl in merge_tables:
+            bkp_exists = bkp_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            if not bkp_exists:
+                continue
+            live_cols = [r["name"] for r in live_conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+            bkp_cols = [r["name"] for r in bkp_conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+            common_cols = [c for c in live_cols if c in bkp_cols]
+            if not common_cols:
+                continue
+            col_list = ", ".join(common_cols)
+            placeholders = ", ".join(["?"] * len(common_cols))
+            rows = bkp_conn.execute(f"SELECT {col_list} FROM {tbl}").fetchall()
+            ins = 0
+            skip = 0
+            for r in rows:
+                cur = live_conn.execute(
+                    f"INSERT OR IGNORE INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                    tuple(r[c] for c in common_cols),
+                )
+                if cur.rowcount > 0:
+                    ins += 1
+                else:
+                    skip += 1
+            inserted_counts[tbl] = ins
+            skipped_existing_counts[tbl] = skip
+
+        log_system_audit(
+            live_conn,
+            actor_username=actor_username,
+            actor_role="admin",
+            category="RECOVERY",
+            action_type="DATABASE_SAFE_MERGE_RESTORE",
+            target_entity=target["filename"],
+            details={
+                "safety_backup": safety_backup["filename"],
+                "inserted": inserted_counts,
+                "preserved_existing": skipped_existing_counts,
+            },
+        )
+        live_conn.commit()
+    except Exception:
+        live_conn.rollback()
+        raise
+    finally:
+        bkp_conn.close()
+        live_conn.close()
+
+    total_inserted = sum(inserted_counts.values())
+    return {
+        "restore_mode": "merge",
+        "restored_from": target["filename"],
+        "safety_backup": safety_backup["filename"],
+        "inserted_counts": inserted_counts,
+        "preserved_existing_counts": skipped_existing_counts,
+        "message": (
+            f"Safe merge recovery completed from {target['filename']}: "
+            f"{total_inserted} missing record(s) restored; all existing records preserved without overwrite. "
+            f"Safety backup: {safety_backup['filename']}."
+        ),
+    }
+
+
+def check_db_health(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return authoritative database connection, integrity, and synchronization health."""
+    resolved_db = get_db_path(db_path)
+    started = datetime.now()
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = get_connection(resolved_db)
+        conn.execute("SELECT 1").fetchone()
+        fk_enabled = bool(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
+        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        pending_sync = conn.execute(
+            "SELECT COUNT(*) FROM sync_queue WHERE status = 'Pending'"
+        ).fetchone()[0]
+        latency_ms = round((datetime.now() - started).total_seconds() * 1000, 2)
+        return {
+            "status": "Connected",
+            "healthy": True,
+            "engine": "SQLite (Centralized Local Authoritative DB)",
+            "journal_mode": str(journal_mode).upper(),
+            "foreign_keys": fk_enabled,
+            "database_path": resolved_db,
+            "backup_directory": get_backup_dir(db_path),
+            "pending_sync_count": pending_sync,
+            "latency_ms": latency_ms,
+            "production_note": (
+                "Single-file SQLite WAL active for prototype. For multi-user cloud hosting (e.g. Render), "
+                "attach a Persistent Disk (SMARTTRANSIT_DB & SMARTTRANSIT_BACKUP_DIR) or migrate to PostgreSQL."
+            ),
+        }
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return {
+            "status": "Connection Error",
+            "healthy": False,
+            "engine": "SQLite",
+            "database_path": resolved_db,
+            "error": str(exc),
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
 def init_db(db_path: Optional[str] = None) -> str:
     """Initialize SQLite schema and seed demo records if needed."""
     resolved = get_db_path(db_path)
     parent = os.path.dirname(os.path.abspath(resolved))
     if parent:
         os.makedirs(parent, exist_ok=True)
+    os.makedirs(get_backup_dir(resolved), exist_ok=True)
     conn = get_connection(resolved)
     try:
         create_tables(conn)
         seed_demo_data(conn)
         seed_schemes_data(conn)
+        seed_centralized_defaults(conn)
         conn.commit()
     finally:
         conn.close()

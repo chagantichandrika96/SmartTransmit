@@ -728,8 +728,10 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
     )
     j2_id = j2_cur.lastrowid
 
-    today_part = datetime.now().strftime("%Y%m%d")
-    demo_tickets = [
+    demo_tickets = []
+    if os.environ.get("SMARTTRANSIT_SEED_DEMO") == "1":
+        today_part = datetime.now().strftime("%Y%m%d")
+        demo_tickets = [
         (
             f"TKT-{today_part}-0001",
             j1_id,

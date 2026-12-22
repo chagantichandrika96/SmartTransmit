@@ -172,3 +172,13 @@ def count_passengers_in_firestore() -> Optional[int]:
     if client is None:
         return None
     return sum(1 for _ in client.collection("passengers").stream())
+
+
+def list_tickets_from_firestore(limit: int = 25) -> Optional[List[Dict[str, Any]]]:
+    """Return recent ticket documents from Cloud Firestore, or None if unavailable."""
+    client = get_firestore_client()
+    if client is None:
+        return None
+    docs = [doc.to_dict() or {} for doc in client.collection("tickets").stream()]
+    docs.sort(key=lambda d: str(d.get("issued_at") or ""), reverse=True)
+    return docs[:limit]

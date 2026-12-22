@@ -43,6 +43,7 @@ from firestore_store import (
     count_passengers_in_firestore,
     get_firestore_status,
     init_firestore,
+    list_tickets_from_firestore,
     save_journey_to_firestore,
     save_passenger_to_firestore,
     save_ticket_to_firestore,
@@ -1152,6 +1153,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     @conductor_required
     def api_conductor_boardings():
         bus_id = request.args.get("bus_id", type=int)
+        fs_tickets = list_tickets_from_firestore(limit=50)
+        if fs_tickets is not None:
+            rows = [
+                t
+                for t in fs_tickets
+                if not bus_id or t.get("bus_id") == bus_id
+            ][:25]
+            return jsonify({"boardings": rows})
         conn = db()
         try:
             query = """

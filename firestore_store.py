@@ -164,3 +164,11 @@ def update_alighting_in_firestore(ticket_id: str, alighting_status: str, alighti
         merge=True,
     )
     return True
+
+
+def count_passengers_in_firestore() -> Optional[int]:
+    """Return total passenger document count from Cloud Firestore, or None if unavailable."""
+    client = get_firestore_client()
+    if client is None:
+        return None
+    return sum(1 for _ in client.collection("passengers").stream())

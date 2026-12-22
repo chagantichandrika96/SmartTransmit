@@ -40,6 +40,7 @@ from database import (
     restore_database_backup,
 )
 from firestore_store import (
+    count_passengers_in_firestore,
     get_firestore_status,
     init_firestore,
     save_journey_to_firestore,
@@ -412,8 +413,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def index():
         conn = db()
         try:
+            fs_passengers = count_passengers_in_firestore()
             stats = {
-                "passengers": conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0],
+                "passengers": (
+                    fs_passengers
+                    if fs_passengers is not None
+                    else conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0]
+                ),
                 "active_journeys": conn.execute(
                     "SELECT COUNT(*) FROM journeys WHERE status = 'Active'"
                 ).fetchone()[0],
@@ -2003,8 +2009,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def api_admin_dashboard_overview():
         conn = db()
         try:
+            fs_passengers = count_passengers_in_firestore()
             kpis = {
-                "total_passengers": conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0],
+                "total_passengers": (
+                    fs_passengers
+                    if fs_passengers is not None
+                    else conn.execute("SELECT COUNT(*) FROM passengers").fetchone()[0]
+                ),
                 "active_journeys": conn.execute("SELECT COUNT(*) FROM journeys WHERE status = 'Active'").fetchone()[0],
                 "completed_journeys": conn.execute("SELECT COUNT(*) FROM journeys WHERE status = 'Completed'").fetchone()[0],
                 "archived_journeys": conn.execute("SELECT COUNT(*) FROM journeys WHERE status = 'Archived'").fetchone()[0],

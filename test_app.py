@@ -136,6 +136,7 @@ def test_complete_firestore_workflows(client):
 
     # 4. Admin login, Control Room search, Emergency Contacts, Dashboard KPIs, Archive & Backup
     assert client.post("/admin/login", data={"username": "admin", "password": "SmartTransit@2026"}).status_code == 302
+    assert client.get("/admin").status_code == 200
     p_full = client.get(f"/api/passengers/search?ref_id={ref_id}").get_json()
     assert len(p_full["emergency_contacts"]) == 2
 

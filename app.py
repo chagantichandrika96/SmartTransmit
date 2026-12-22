@@ -180,7 +180,8 @@ def create_app() -> Flask:
     @app.route("/admin")
     @admin_required
     def admin_dashboard():
-        return render_template("admin.html")
+        service_categories = ["Pallevelugu", "Ultra Pallevelugu", "City Ordinary", "Metro Express", "Express"]
+        return render_template("admin_dashboard.html", service_categories=service_categories)
 
     # ------------------------------------------------------------------
     # Passenger Registration & Search

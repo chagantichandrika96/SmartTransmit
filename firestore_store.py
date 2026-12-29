@@ -17,6 +17,7 @@ _fs_app = None
 _fs_client = None
 _fs_init_error: Optional[str] = None
 _fs_override_client = None
+_reference_seeded = False
 
 
 class FirestoreUnavailableError(RuntimeError):
@@ -124,10 +125,14 @@ def _next_int_id(client: Any, counter_name: str) -> int:
 # ---------------------------------------------------------------------------
 
 def ensure_reference_data() -> None:
-    """Seed minimal reference data (admins, conductors, buses, routes, schemes, settings) if empty."""
+    """Seed minimal reference data (admins, conductors, buses, routes, schemes, settings) once per process."""
+    global _reference_seeded
+    if _reference_seeded and _fs_override_client is None:
+        return
     client = get_firestore_client()
     if client is None:
         return
+    _reference_seeded = True
 
     if not _col_docs(client, "admins"):
         client.collection("admins").document("admin").set(

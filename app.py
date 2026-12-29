@@ -107,8 +107,10 @@ def create_app() -> Flask:
     # Pages & Auth
     # ------------------------------------------------------------------
 
-    @app.route("/")
+    @app.route("/", methods=["GET", "HEAD"])
     def index():
+        if request.method == "HEAD":
+            return "", 200
         try:
             ov = fs.get_dashboard_overview()
             kpis = ov["kpis"]

@@ -74,11 +74,20 @@ def create_app() -> Flask:
 
     fs.init_firestore()
     if fs.get_firestore_client() is not None:
-        fs.ensure_reference_data()
+        try:
+            fs.ensure_reference_data()
+        except Exception:
+            pass
 
     @app.errorhandler(FirestoreUnavailableError)
     def handle_firestore_unavailable(exc: FirestoreUnavailableError):
         return jsonify({"error": f"Database unavailable: {exc}"}), 503
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(exc: Exception):
+        if "ResourceExhausted" in type(exc).__name__ or "429" in str(exc):
+            return jsonify({"error": "Firestore daily quota exceeded. Please try again later."}), 503
+        raise exc
 
     def admin_required(fn):
         @wraps(fn)

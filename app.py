@@ -476,6 +476,7 @@ def create_app() -> Flask:
                 passengers_list.append(
                     {
                         **t,
+                        "passenger_id": t.get("reference_id"),
                         "mobile_number": (p or {}).get("mobile_number"),
                         "age": (p or {}).get("age"),
                         "emergency_contacts": (p or {}).get("emergency_contacts", []),
@@ -522,11 +523,37 @@ def create_app() -> Flask:
         custom_note = _clean_text(data.get("custom_note") or data.get("message") or "", 300)
         message = custom_note or f"{alert_type} (Simulated Demo)"
 
+        client = fs.require_firestore_client()
+        if ref_id == "ALL" and trip_id:
+            j_tickets = [t for t in fs._col_docs(client, "tickets") if t.get("trip_id") == trip_id]
+            seen_refs = set()
+            created_logs = []
+            for t in j_tickets:
+                rid = str(t.get("reference_id") or "").upper()
+                if not rid or rid in seen_refs:
+                    continue
+                seen_refs.add(rid)
+                lid = fs._next_int_id(client, "notification_logs")
+                log_doc = {
+                    "id": lid,
+                    "reference_id": rid,
+                    "passenger_name": t.get("passenger_name", ""),
+                    "trip_id": trip_id,
+                    "bus_number": bus_number,
+                    "alert_type": alert_type,
+                    "message": message,
+                    "status": sim_status,
+                    "mode": "DEMO_ONLY",
+                    "created_at": _now_str(),
+                }
+                client.collection("notification_logs").document(str(lid)).set(log_doc)
+                created_logs.append(log_doc)
+            return jsonify({"message": f"Simulated notifications logged for {len(created_logs)} passenger(s).", "notifications": created_logs}), 201
+
         p = fs.get_passenger_from_firestore(ref_id)
         if not p:
             return jsonify({"error": "Passenger not found."}), 404
 
-        client = fs.require_firestore_client()
         lid = fs._next_int_id(client, "notification_logs")
         log_doc = {
             "id": lid,

@@ -499,20 +499,44 @@ def create_app() -> Flask:
     @admin_required
     def api_admin_notify():
         data = request.get_json(silent=True) or {}
-        ref_id = _clean_text(data.get("reference_id"), 20).upper()
+        ref_id = _clean_text(data.get("reference_id") or data.get("passenger_id"), 20).upper()
+        if not ref_id:
+            return jsonify({"error": "Passenger Reference ID is required."}), 400
+
         trip_id = _clean_text(data.get("trip_id"), 40)
-        message = _clean_text(data.get("message") or "Emergency safety alert (Simulated Demo).", 300)
+        bus_number = _clean_text(data.get("bus_number"), 40)
+        journey_id = data.get("journey_id")
+        if journey_id is not None and not trip_id:
+            try:
+                j = fs.get_journey_by_id(int(journey_id))
+                if j:
+                    trip_id = j.get("trip_id", "")
+                    bus_number = bus_number or j.get("bus_number", "")
+            except (TypeError, ValueError):
+                pass
+
+        alert_type = _clean_text(data.get("alert_type") or "Safety Alert", 80)
+        sim_status = _clean_text(data.get("status") or "Simulated Sent", 30)
+        if sim_status not in ("Pending", "Simulated Sent", "Failed"):
+            sim_status = "Simulated Sent"
+        custom_note = _clean_text(data.get("custom_note") or data.get("message") or "", 300)
+        message = custom_note or f"{alert_type} (Simulated Demo)"
+
         p = fs.get_passenger_from_firestore(ref_id)
         if not p:
             return jsonify({"error": "Passenger not found."}), 404
+
         client = fs.require_firestore_client()
         lid = fs._next_int_id(client, "notification_logs")
         log_doc = {
             "id": lid,
             "reference_id": ref_id,
+            "passenger_name": p.get("full_name", ""),
             "trip_id": trip_id,
+            "bus_number": bus_number,
+            "alert_type": alert_type,
             "message": message,
-            "status": "Simulated Sent",
+            "status": sim_status,
             "mode": "DEMO_ONLY",
             "created_at": _now_str(),
         }

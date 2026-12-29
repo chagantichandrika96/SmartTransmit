@@ -153,3 +153,17 @@ def test_complete_firestore_workflows(client):
     assert client.post(f"/api/admin/backups/{bkp['id']}/restore", json={"confirm": True}).status_code == 200
     assert client.post(f"/api/admin/journeys/{jid}/archive", json={"confirm": True}).status_code == 200
     assert client.post(f"/api/admin/journeys/{jid}/restore", json={"confirm": True}).status_code == 200
+
+    # 5. Simulated emergency notification (frontend payload format)
+    notif = client.post(
+        "/api/admin/notify",
+        json={
+            "journey_id": jid,
+            "passenger_id": ref_id,
+            "alert_type": "Breakdown / Delay",
+            "status": "Simulated Sent",
+            "custom_note": "Demo alert",
+        },
+    )
+    assert notif.status_code == 201
+    assert notif.get_json()["notification"]["reference_id"] == ref_id

@@ -630,12 +630,19 @@ def create_app() -> Flask:
                     "scheme_code": sc,
                     "scheme_name": t.get("scheme_name", sc),
                     "ticket_count": 0,
+                    "passenger_count": 0,
+                    "total_normal_fare": 0.0,
                     "total_reimbursement_claim": 0.0,
                     "total_payable_collected": 0.0,
                 }
+            normal = float(t.get("normal_fare") if t.get("normal_fare") is not None else (t.get("total_fare") or 0))
+            concession = float(t.get("concession_amount") or 0)
+            payable = float(t.get("final_payable_amount") if t.get("final_payable_amount") is not None else (t.get("total_fare") or 0))
             summary[sc]["ticket_count"] += 1
-            summary[sc]["total_reimbursement_claim"] += float(t.get("concession_amount", 0) or 0)
-            summary[sc]["total_payable_collected"] += float(t.get("total_fare", 0) or 0)
+            summary[sc]["passenger_count"] += int(t.get("passenger_count") or 1)
+            summary[sc]["total_normal_fare"] = round(summary[sc]["total_normal_fare"] + normal, 2)
+            summary[sc]["total_reimbursement_claim"] = round(summary[sc]["total_reimbursement_claim"] + concession, 2)
+            summary[sc]["total_payable_collected"] = round(summary[sc]["total_payable_collected"] + payable, 2)
         return jsonify({"summary": list(summary.values()), "tickets": tickets[:40]})
 
     @app.route("/api/admin/scheme-audit-logs", methods=["GET"])

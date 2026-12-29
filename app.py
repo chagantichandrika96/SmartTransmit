@@ -73,11 +73,6 @@ def create_app() -> Flask:
     app.secret_key = os.environ.get("SMARTTRANSIT_SECRET_KEY", "smarttransit-dev-secret-key")
 
     fs.init_firestore()
-    if fs.get_firestore_client() is not None:
-        try:
-            fs.ensure_reference_data()
-        except Exception:
-            pass
 
     @app.errorhandler(FirestoreUnavailableError)
     def handle_firestore_unavailable(exc: FirestoreUnavailableError):
@@ -129,7 +124,7 @@ def create_app() -> Flask:
                 "tickets": kpis["total_tickets"],
                 "buses": len(fs.list_buses()),
             }
-        except FirestoreUnavailableError:
+        except Exception:
             stats = {"passengers": 0, "active_journeys": 0, "tickets": 0, "buses": 0}
         return render_template("index.html", stats=stats)
 

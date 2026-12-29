@@ -551,7 +551,7 @@ def list_journeys(status: Optional[str] = None, bus_number: Optional[str] = None
             continue
         if trip_id and trip_id.lower() not in str(j.get("trip_id", "")).lower():
             continue
-        out.append(j)
+        out.append({**j, "journey_id": j.get("journey_id") or j.get("id")})
     out.sort(key=lambda r: int(r.get("id", 0)), reverse=True)
     return out
 

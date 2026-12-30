@@ -6,6 +6,7 @@ from functools import wraps
 from typing import Any, Dict, List, Optional
 
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.exceptions import HTTPException
 
 import firestore_store as fs
 from firestore_store import FirestoreUnavailableError
@@ -80,6 +81,8 @@ def create_app() -> Flask:
 
     @app.errorhandler(Exception)
     def handle_unexpected_error(exc: Exception):
+        if isinstance(exc, HTTPException):
+            return exc
         if "ResourceExhausted" in type(exc).__name__ or "429" in str(exc):
             return jsonify({"error": "Firestore daily quota exceeded. Please try again later."}), 503
         raise exc
@@ -127,6 +130,10 @@ def create_app() -> Flask:
         except Exception:
             stats = {"passengers": 0, "active_journeys": 0, "tickets": 0, "buses": 0}
         return render_template("index.html", stats=stats)
+
+    @app.route("/favicon.ico")
+    def favicon():
+        return "", 204
 
     @app.route("/registration")
     def registration_page():

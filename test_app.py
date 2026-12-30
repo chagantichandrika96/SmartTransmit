@@ -65,8 +65,10 @@ def client():
 
 
 def test_complete_firestore_workflows(client):
-    # 1. Public pages & registration
+    # 1. Public pages, favicon, unknown route & registration
     assert client.get("/").status_code == 200
+    assert client.get("/favicon.ico").status_code == 204
+    assert client.get("/nonexistent-route").status_code == 404
     reg = client.post(
         "/api/passengers/register",
         json={

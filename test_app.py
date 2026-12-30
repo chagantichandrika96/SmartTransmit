@@ -167,3 +167,15 @@ def test_complete_firestore_workflows(client):
     )
     assert notif.status_code == 201
     assert notif.get_json()["notification"]["reference_id"] == ref_id
+
+    # 6. Scheme update & audit log columns
+    upd = client.post("/api/admin/schemes/SENIOR_CITIZEN", json={"concession_percent": 30})
+    assert upd.status_code == 200
+    logs = client.get("/api/admin/scheme-audit-logs").get_json()["logs"]
+    assert len(logs) >= 1
+    latest = logs[0]
+    assert latest["actor_username"] == "admin"
+    assert latest["action_type"] == "UPDATE_SCHEME"
+    assert latest["target_entity"] == "SENIOR_CITIZEN"
+    assert "25" in latest["old_value"]
+    assert "30" in latest["new_value"]

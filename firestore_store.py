@@ -442,12 +442,16 @@ def get_scheme(scheme_code: str) -> Optional[Dict[str, Any]]:
     return snap.to_dict() if snap.exists else None
 
 
-def update_scheme(scheme_code: str, updates: Dict[str, Any], actor: str) -> Optional[Dict[str, Any]]:
+def update_scheme(scheme_code: str, updates: Dict[str, Any], actor: str, actor_role: str = "admin", reason: str = "") -> Optional[Dict[str, Any]]:
     client = require_firestore_client()
     ref = client.collection("schemes").document(scheme_code)
     snap = ref.get()
     if not snap.exists:
         return None
+    prev = snap.to_dict() or {}
+    old_parts = {k: prev.get(k) for k in updates if k != "updated_at"}
+    new_parts = {k: updates.get(k) for k in updates if k != "updated_at"}
+
     updates["updated_at"] = _now_str()
     ref.set(updates, merge=True)
     log_id = _next_int_id(client, "scheme_audit_logs")
@@ -456,8 +460,15 @@ def update_scheme(scheme_code: str, updates: Dict[str, Any], actor: str) -> Opti
             "id": log_id,
             "scheme_code": scheme_code,
             "action": "UPDATE_SCHEME",
+            "action_type": "UPDATE_SCHEME",
+            "target_entity": scheme_code,
+            "old_value": json.dumps(old_parts) if old_parts else "",
+            "new_value": json.dumps(new_parts) if new_parts else "",
+            "reason": reason,
             "details": json.dumps(updates),
             "actor": actor,
+            "actor_username": actor,
+            "actor_role": actor_role,
             "created_at": _now_str(),
         }
     )
@@ -468,7 +479,21 @@ def list_scheme_audit_logs() -> List[Dict[str, Any]]:
     client = require_firestore_client()
     rows = _col_docs(client, "scheme_audit_logs")
     rows.sort(key=lambda r: int(r.get("id", 0)), reverse=True)
-    return rows[:50]
+    normalized = []
+    for r in rows[:50]:
+        normalized.append(
+            {
+                **r,
+                "actor_username": r.get("actor_username") or r.get("actor") or "",
+                "actor_role": r.get("actor_role") or "",
+                "action_type": r.get("action_type") or r.get("action") or "",
+                "target_entity": r.get("target_entity") or r.get("scheme_code") or "",
+                "old_value": r.get("old_value") or "",
+                "new_value": r.get("new_value") or r.get("details") or "",
+                "reason": r.get("reason") or "",
+            }
+        )
+    return normalized
 
 
 # ---------------------------------------------------------------------------
